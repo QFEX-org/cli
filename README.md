@@ -2,7 +2,7 @@
 
 [![CI](https://github.com/QFEX-org/cli/actions/workflows/ci.yml/badge.svg)](https://github.com/QFEX-org/cli/actions/workflows/ci.yml)
 [![Release](https://github.com/QFEX-org/cli/actions/workflows/release.yml/badge.svg)](https://github.com/QFEX-org/cli/actions/workflows/release.yml)
-[![Go Reference](https://pkg.go.dev/badge/github.com/qfex/cli.svg)](https://pkg.go.dev/github.com/qfex/cli)
+[![Go Reference](https://pkg.go.dev/badge/github.com/QFEX-org/cli.svg)](https://pkg.go.dev/github.com/QFEX-org/cli)
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE.md)
 [![Discord](https://img.shields.io/badge/Discord-Join-5865F2?logo=discord&logoColor=white)](https://discord.qfex.com/)
 
