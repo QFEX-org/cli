@@ -14,10 +14,17 @@ import (
 // Client communicates with the qfex daemon over a Unix socket.
 type Client struct {
 	socketPath string
+	session    *protocol.Session
 }
 
 func New(socketPath string) *Client {
 	return &Client{socketPath: socketPath}
+}
+
+// ForSession pins subsequent requests to the login and account checked by the CLI.
+func (c Client) ForSession(session protocol.Session) *Client {
+	c.session = &session
+	return &c
 }
 
 // Send sends a one-shot request and returns the response.
@@ -41,7 +48,7 @@ func (c *Client) sendOnConn(ctx context.Context, conn net.Conn, cmd string, para
 		}
 	}
 
-	req := protocol.Request{Cmd: cmd, Params: rawParams}
+	req := protocol.Request{Cmd: cmd, Params: rawParams, Session: c.session}
 	b, err := json.Marshal(req)
 	if err != nil {
 		return nil, fmt.Errorf("marshal request: %w", err)
@@ -83,7 +90,7 @@ func (c *Client) Watch(ctx context.Context, params protocol.WatchParams, fn func
 	defer conn.Close()
 
 	// Send watch request
-	req := protocol.Request{Cmd: protocol.CmdWatch}
+	req := protocol.Request{Cmd: protocol.CmdWatch, Session: c.session}
 	req.Params, err = json.Marshal(params)
 	if err != nil {
 		return err

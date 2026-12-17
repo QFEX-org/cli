@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -66,19 +67,35 @@ func init() {
 }
 
 func runDaemonStart(cmd *cobra.Command, args []string) error {
-	if cli.IsRunning() {
-		fmt.Println(`{"status": "already_running"}`)
-		return nil
+	pid, err := startDaemon()
+	if err != nil {
+		return err
 	}
+	if cfg.HasCredentials() {
+		if err := waitForTrade(cmd.Context()); err != nil {
+			return err
+		}
+	}
+	if pid == 0 {
+		fmt.Fprintln(cmd.OutOrStdout(), `{"status":"already_running"}`)
+	} else {
+		fmt.Fprintf(cmd.OutOrStdout(), `{"status":"started","pid":%d,"log":%q}`+"\n", pid, config.LogPath())
+	}
+	return nil
+}
 
+func startDaemon() (int, error) {
+	if daemonIsRunning() {
+		return 0, nil
+	}
 	exe, err := os.Executable()
 	if err != nil {
-		return fmt.Errorf("finding executable: %w", err)
+		return 0, fmt.Errorf("finding executable: %w", err)
 	}
 
 	logFile, err := openDaemonLog(config.LogPath())
 	if err != nil {
-		return fmt.Errorf("opening log file: %w", err)
+		return 0, fmt.Errorf("opening log file: %w", err)
 	}
 	defer logFile.Close()
 
@@ -89,7 +106,7 @@ func runDaemonStart(cmd *cobra.Command, args []string) error {
 	proc.SysProcAttr = &syscall.SysProcAttr{Setsid: true}
 
 	if err := proc.Start(); err != nil {
-		return fmt.Errorf("starting daemon: %w", err)
+		return 0, fmt.Errorf("starting daemon: %w", err)
 	}
 
 	// Wait for the daemon socket to be ready
@@ -101,70 +118,106 @@ func runDaemonStart(cmd *cobra.Command, args []string) error {
 		}
 	}
 	if !cli.IsRunning() {
-		return fmt.Errorf("daemon did not start in time; check %s", config.LogPath())
+		return 0, fmt.Errorf("daemon did not start in time; check %s", config.LogPath())
 	}
 
-	// If credentials are configured, wait for trade authentication
-	if cfg.HasCredentials() {
-		authDeadline := time.Now().Add(15 * time.Second)
-		for time.Now().Before(authDeadline) {
-			resp, err := cli.Send(cmd.Context(), protocol.CmdStatus, nil)
-			if err == nil && resp.OK {
-				var status struct {
-					TradeAuthed bool `json:"trade_authed"`
-				}
-				if json.Unmarshal(resp.Data, &status) == nil && status.TradeAuthed {
-					break
-				}
-			}
-			time.Sleep(200 * time.Millisecond)
+	return proc.Process.Pid, nil
+}
+
+func daemonStatus(ctx context.Context) (protocol.Status, error) {
+	var status protocol.Status
+	ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+	defer cancel()
+	resp, err := cli.Send(ctx, protocol.CmdStatus, nil)
+	if err != nil {
+		return status, err
+	}
+	if !resp.OK {
+		return status, fmt.Errorf("daemon status failed: %s", resp.Error)
+	}
+	err = json.Unmarshal(resp.Data, &status)
+	return status, err
+}
+
+func sameSession(status protocol.Status) bool {
+	return status.Env == cfg.Environment() && status.Account == cfg.Account() && status.LoginID == cfg.LoginID
+}
+
+func waitForTrade(ctx context.Context) error {
+	ctx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	for {
+		status, err := daemonStatus(ctx)
+		if err != nil {
+			return err
+		}
+		if !sameSession(status) {
+			return fmt.Errorf("daemon does not match the current login or account, run 'qfex daemon restart'")
+		}
+		if status.TradeAuthed {
+			return nil
+		}
+		if status.AuthRejected {
+			return fmt.Errorf("trade authentication rejected, check your account and run 'qfex login'")
+		}
+		select {
+		case <-ctx.Done():
+			return fmt.Errorf("trade authentication timed out, check 'qfex auth status' and %s", config.LogPath())
+		case <-time.After(200 * time.Millisecond):
 		}
 	}
-
-	fmt.Printf(`{"status": "started", "pid": %d, "log": %q}`+"\n", proc.Process.Pid, config.LogPath())
-	return nil
 }
 
 func runDaemonStop(cmd *cobra.Command, args []string) error {
-	pidData, err := os.ReadFile(config.PIDPath())
+	pid, err := stopDaemon(cmd.Context())
 	if err != nil {
-		if os.IsNotExist(err) {
-			fmt.Println(`{"status": "not_running"}`)
-			return nil
+		return err
+	}
+	if pid == 0 {
+		fmt.Fprintln(cmd.OutOrStdout(), `{"status":"not_running"}`)
+	} else {
+		fmt.Fprintf(cmd.OutOrStdout(), `{"status":"stopped","pid":%d}`+"\n", pid)
+	}
+	return nil
+}
+
+func stopDaemon(ctx context.Context) (int, error) {
+	if !daemonIsRunning() {
+		return 0, nil
+	}
+	status, err := daemonStatus(ctx)
+	if err != nil {
+		return 0, err
+	}
+	pid := status.PID
+	if pid == 0 {
+		// Daemons from earlier releases only published their PID on disk.
+		data, err := os.ReadFile(config.PIDPath())
+		if err != nil {
+			return 0, fmt.Errorf("reading daemon PID: %w", err)
 		}
-		return fmt.Errorf("reading PID file: %w", err)
+		pid, err = strconv.Atoi(strings.TrimSpace(string(data)))
+		if err != nil {
+			return 0, fmt.Errorf("invalid daemon PID: %w", err)
+		}
 	}
-
-	pidStr := strings.TrimSpace(string(pidData))
-	pid, err := strconv.Atoi(pidStr)
-	if err != nil {
-		return fmt.Errorf("invalid PID %q: %w", pidStr, err)
+	if pid <= 1 || pid == os.Getpid() {
+		return 0, fmt.Errorf("invalid daemon PID")
 	}
-
 	proc, err := os.FindProcess(pid)
 	if err != nil {
-		fmt.Println(`{"status": "not_running"}`)
-		return nil
+		return 0, err
 	}
-
 	if err := proc.Signal(syscall.SIGTERM); err != nil {
-		fmt.Println(`{"status": "not_running"}`)
-		return nil
+		return 0, err
 	}
-
-	// Wait for shutdown
-	for i := 0; i < 30; i++ {
-		time.Sleep(200 * time.Millisecond)
-		if err := proc.Signal(syscall.Signal(0)); err != nil {
-			fmt.Printf(`{"status": "stopped", "pid": %d}`+"\n", pid)
-			return nil
+	for range 30 {
+		time.Sleep(100 * time.Millisecond)
+		if !daemonIsRunning() {
+			return pid, nil
 		}
 	}
-
-	// Force kill
-	proc.Signal(syscall.SIGKILL)
-	fmt.Printf(`{"status": "killed", "pid": %d}`+"\n", pid)
-	return nil
+	return 0, fmt.Errorf("daemon (pid %d) still running after shutdown request", pid)
 }
 
 func runDaemonStatus(cmd *cobra.Command, args []string) error {
@@ -177,10 +230,9 @@ func runDaemonStatus(cmd *cobra.Command, args []string) error {
 }
 
 func runDaemonRestart(cmd *cobra.Command, args []string) error {
-	if err := runDaemonStop(cmd, args); err != nil {
+	if _, err := stopDaemon(cmd.Context()); err != nil {
 		return err
 	}
-	time.Sleep(500 * time.Millisecond)
 	return runDaemonStart(cmd, args)
 }
 
@@ -188,7 +240,10 @@ func restartDaemonIfRunning(cmd *cobra.Command) error {
 	if !daemonIsRunning() {
 		return nil
 	}
-	return daemonRestart(cmd, nil)
+	quiet := &cobra.Command{}
+	quiet.SetContext(cmd.Context())
+	quiet.SetOut(io.Discard)
+	return daemonRestart(quiet, nil)
 }
 
 func runDaemonForeground(cmd *cobra.Command, args []string) error {

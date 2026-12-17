@@ -14,11 +14,11 @@ import (
 // agentMDContent is written as both CLAUDE.md and AGENTS.md.
 const agentMDContent = `# qfex CLI
 
-You can run any ` + "`qfex`" + ` command freely — treat it like ` + "`curl`" + ` or ` + "`jq`" + `. All output is JSON on stdout, errors on stderr, non-zero exit code on failure.
+Check the environment and selected account with qfex auth status. Preview orders with qfex order place --dry-run before submitting them. Production orders use real funds.
 
 ## Key facts
 
-- **All output is JSON.** Pipe to ` + "`jq`" + ` for extraction.
+- **Query results are JSON** except for CSV exports and text utilities like market symbols. Pipe to ` + "`jq`" + ` for extraction.
 - **The daemon starts automatically** when a command needs it — never run ` + "`qfex daemon start`" + ` manually.
 - **` + "`--wait`" + ` on order place** blocks until the terminal status (FILLED, CANCELLED, REJECTED, etc.) instead of returning after the initial ACK.
 
@@ -29,7 +29,10 @@ The daemon starts automatically and is the preferred way to access market data �
 ` + "```sh" + `
 qfex market symbols                    # all tradeable symbols
 qfex market refdata                    # reference data
-qfex market metrics                    # mark price, volume, OI
+qfex market metrics --symbol AAPL-USD  # contract prices, volume, OI
+qfex market leverage --symbol AAPL-USD # public limits
+qfex account snapshot                  # balance and positions
+qfex account equity --duration 1w      # selected account
 qfex history orders                    # filled/closed order history
 qfex history trades                    # trade history
 qfex account fees                      # fee tiers
@@ -67,7 +70,7 @@ RESULT=$(qfex order place --symbol AAPL-USD --side BUY --type MARKET --tif IOC -
 echo $RESULT | jq '{status: .status, filled: (.quantity - .quantity_remaining)}'
 
 # List all open orders
-qfex order list | jq '.[] | {id: .order_id, symbol: .symbol, side: .side, price: .price}'
+qfex order list | jq '.orders[] | {id: .order_id, symbol: .symbol, side: .side, price: .price}'
 ` + "```" + `
 
 ## Error handling

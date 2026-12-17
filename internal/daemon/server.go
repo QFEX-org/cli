@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"log"
 	"net"
+	"net/url"
 	"os"
 	"time"
 
@@ -39,6 +40,9 @@ func (s *Server) Run(ctx context.Context) error {
 		os.Remove(s.socketPath)
 	}()
 
+	if err := os.Chmod(s.socketPath, 0600); err != nil {
+		return err
+	}
 	s.log.Printf("Server: listening on %s", s.socketPath)
 
 	go func() {
@@ -71,6 +75,17 @@ func (s *Server) handleConn(ctx context.Context, conn net.Conn) {
 		if err := json.Unmarshal(line, &req); err != nil {
 			writeResponse(conn, protocol.Response{OK: false, Error: "invalid JSON: " + err.Error()})
 			continue
+		}
+
+		// The daemon may have been restarted for a different account since
+		// the client's status check. Never send a private command in that case.
+		if expected := req.Session; expected != nil {
+			c := s.d.cfg
+			authed, _ := s.d.trade.authStatus()
+			if !authed || expected.Env != c.Environment() || expected.Account != c.Account() || expected.LoginID != c.LoginID {
+				writeResponse(conn, errResp("trade session changed, check 'qfex auth status'"))
+				return
+			}
 		}
 
 		// Watch commands keep the connection open
@@ -340,18 +355,25 @@ func (s *Server) dispatch(ctx context.Context, req *protocol.Request) protocol.R
 // ---- Handlers ----
 
 func (s *Server) handleStatus() protocol.Response {
-	env := "prod"
-	if s.d.cfg.IsUAT() {
-		env = "uat"
-	}
-	return okResp(mustMarshal(map[string]any{
-		"running":       true,
-		"env":           env,
-		"mds_url":       s.d.cfg.MDS(),
-		"trade_url":     s.d.cfg.TradeWS(),
-		"mds_connected": s.d.mds.conn != nil,
-		"trade_authed":  s.d.trade.IsAuthed(),
+	cfg := s.d.cfg
+	s.d.mds.mu.Lock()
+	connected := s.d.mds.conn != nil
+	s.d.mds.mu.Unlock()
+	authed, rejected := s.d.trade.authStatus()
+	return okResp(mustMarshal(protocol.Status{
+		Running: true, PID: os.Getpid(),
+		Env: cfg.Environment(), Account: cfg.Account(), LoginID: cfg.LoginID,
+		MDSURL: publicEndpoint(cfg.MDS()), TradeURL: publicEndpoint(cfg.TradeWS()),
+		MDSConnected: connected, TradeAuthed: authed, AuthRejected: rejected,
 	}))
+}
+
+func publicEndpoint(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil {
+		return ""
+	}
+	return (&url.URL{Scheme: u.Scheme, Host: u.Host, Path: u.Path}).String()
 }
 
 func (s *Server) handleGetBBO(p protocol.GetBBOParams) protocol.Response {
@@ -500,37 +522,14 @@ func (s *Server) handlePlaceOrder(ctx context.Context, p protocol.PlaceOrderPara
 		p.ClientOrderID = newClientOrderID()
 	}
 
-	cmd := map[string]any{
-		"type": "add_order",
-		"params": map[string]any{
-			"symbol":              p.Symbol,
-			"side":                p.Side,
-			"order_type":          p.OrderType,
-			"order_time_in_force": p.TimeInForce,
-			"quantity":            p.Quantity,
-			"price":               p.Price,
-			"reduce_only":         p.ReduceOnly,
-			"take_profit":         p.TakeProfit,
-			"stop_loss":           p.StopLoss,
-			"client_order_id":     p.ClientOrderID,
-		},
-	}
-	params := cmd["params"].(map[string]any)
-	if p.TakeProfit == 0 {
-		delete(params, "take_profit")
-	}
-	if p.StopLoss == 0 {
-		delete(params, "stop_loss")
-	}
-	if p.ClientOrderID == "" {
-		delete(params, "client_order_id")
-	}
+	cmd := p.AddOrderMessage()
 
 	// Pre-register the final-status pending BEFORE sending the order so we
 	// cannot miss a terminal response that arrives right after the ACK.
 	var finalCh chan json.RawMessage
 	if p.WaitForFinal {
 		finalCh = s.d.trade.PreRegisterFinal(p.ClientOrderID)
+		defer s.d.trade.removePending(finalCh)
 	}
 
 	ackData, err := s.d.trade.Send(ctx, cmd, "order_response", p.ClientOrderID)
@@ -625,15 +624,11 @@ func (s *Server) handleModifyOrder(ctx context.Context, p protocol.ModifyOrderPa
 }
 
 func (s *Server) handleGetOrder(ctx context.Context, p protocol.GetOrderParams) protocol.Response {
-	// Check local cache first
-	if o := s.d.state.getOrder(p.OrderID); o != nil {
-		return okResp(mustMarshal(o))
-	}
 	cmd := map[string]any{
 		"type":   "get_order",
 		"params": map[string]any{"order_id": p.OrderID, "symbol": p.Symbol},
 	}
-	data, err := s.d.trade.Send(ctx, cmd, "order_response", "")
+	data, err := s.d.trade.Send(ctx, cmd, "get_order_response", p.OrderID)
 	if err != nil {
 		return errResp(err.Error())
 	}
@@ -654,9 +649,7 @@ func (s *Server) handleGetOrders(ctx context.Context, p protocol.GetOrdersParams
 	cmd := map[string]any{"type": "get_user_orders", "params": params}
 	data, err := s.d.trade.Send(ctx, cmd, "all_orders_response", "")
 	if err != nil {
-		// Fall back to local cache
-		orders := s.d.state.getAllOrders()
-		return okResp(mustMarshal(orders))
+		return errResp(err.Error())
 	}
 	return okResp(data)
 }

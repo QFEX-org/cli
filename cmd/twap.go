@@ -40,7 +40,6 @@ specified interval.
 Example:
   qfex twap add --symbol AAPL-USD --side BUY --qty 100 --num-orders 10 --interval 30`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		requireDaemon()
 		requireAuth()
 
 		if twapSymbol == "" || twapSide == "" || twapQty == 0 || twapNumOrders == 0 || twapInterval == 0 {
@@ -81,7 +80,6 @@ var cancelStopOrderCmd = &cobra.Command{
 	Use:   "cancel",
 	Short: "Cancel a stop order",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		requireDaemon()
 		requireAuth()
 		if stopOrderID == "" {
 			return fmt.Errorf("required: --stop-order-id")
@@ -97,7 +95,6 @@ var modifyStopOrderCmd = &cobra.Command{
 	Use:   "modify",
 	Short: "Modify a stop order",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		requireDaemon()
 		requireAuth()
 		if stopOrderID == "" || stopSymbol == "" || stopPrice == 0 || stopQty == 0 {
 			return fmt.Errorf("required: --stop-order-id, --symbol, --price, --qty")

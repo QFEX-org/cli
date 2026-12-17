@@ -2,7 +2,6 @@ package cmd
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/signal"
@@ -29,6 +28,7 @@ func init() {
 	watchCmd.AddCommand(makeWatchSymbolCmd("trades", "Watch public trades", protocol.StreamTrades))
 	watchCmd.AddCommand(makeWatchSymbolCmd("mark-price", "Watch mark price", protocol.StreamMarkPrice))
 	watchCmd.AddCommand(makeWatchSymbolCmd("funding-rate", "Watch funding rate", protocol.StreamFundingRate))
+	watchCmd.AddCommand(makeWatchSymbolCmd("open-interest", "Watch open interest", protocol.StreamOpenInterest))
 	watchCmd.AddCommand(makeWatchSymbolCmd("underlier", "Watch underlier price", protocol.StreamUnderlier))
 
 	watchCmd.AddCommand(makeWatchAccountCmd("positions", "Watch position updates", protocol.StreamPositions))
@@ -76,7 +76,6 @@ func makeWatchAccountCmd(use, short, stream string) *cobra.Command {
 		Use:   use,
 		Short: short,
 		Run: func(cmd *cobra.Command, args []string) {
-			requireDaemon()
 			requireAuth()
 			runWatch(protocol.WatchParams{Stream: stream})
 		},
@@ -100,14 +99,8 @@ func runWatch(params protocol.WatchParams) {
 	fmt.Fprintln(os.Stderr, " (Ctrl+C to stop)")
 
 	err := cli.Watch(ctx, params, func(evt protocol.Event) error {
-		var v any
-		if err := json.Unmarshal(evt.Data, &v); err != nil {
-			fmt.Println(string(evt.Data))
-			return nil
-		}
-		out, _ := json.Marshal(v)
-		fmt.Println(string(out))
-		return nil
+		_, err := fmt.Fprintln(os.Stdout, string(evt.Data))
+		return err
 	})
 
 	if err != nil && ctx.Err() == nil {

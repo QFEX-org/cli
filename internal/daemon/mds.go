@@ -62,6 +62,7 @@ type MDSWS struct {
 	log   *log.Logger
 
 	mu         sync.Mutex
+	writeMu    sync.Mutex
 	conn       *websocket.Conn
 	subscribed map[string]bool // channel keys that have been subscribed
 }
@@ -102,7 +103,7 @@ func (m *MDSWS) connect(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("dial: %w", err)
 	}
-	m.log.Printf("MDS: connected to %s", m.url)
+	m.log.Print("MDS: connected")
 
 	m.mu.Lock()
 	m.conn = conn
@@ -304,6 +305,8 @@ func (m *MDSWS) sendSubscribe(conn *websocket.Conn, channel string, symbols []st
 	if len(intervals) > 0 {
 		msg["intervals"] = intervals
 	}
+	m.writeMu.Lock()
+	defer m.writeMu.Unlock()
 	return conn.WriteJSON(msg)
 }
 

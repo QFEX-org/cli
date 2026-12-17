@@ -1,7 +1,10 @@
 package cmd
 
 import (
+	"encoding/json"
 	"fmt"
+	"math"
+	"strings"
 
 	"github.com/spf13/cobra"
 
@@ -29,10 +32,13 @@ var (
 	orderOffset       int
 	orderReduceOnly   bool
 	orderWait         bool
+	orderDark         bool
+	orderDryRun       bool
 )
 
 var placeOrderCmd = &cobra.Command{
 	Use:   "place",
+	Args:  cobra.NoArgs,
 	Short: "Place a new order",
 	Long: `Place a new order on QFEX.
 
@@ -46,16 +52,6 @@ Examples:
   # Limit with take profit and stop loss
   qfex order place --symbol AAPL-USD --side BUY --type LIMIT --tif GTC --qty 1 --price 150 --tp 180 --sl 140`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		requireDaemon()
-		requireAuth()
-
-		if orderSymbol == "" || orderSide == "" || orderType == "" || orderTIF == "" || orderQty == 0 {
-			return fmt.Errorf("required: --symbol, --side, --type, --tif, --qty")
-		}
-		if (orderType == "LIMIT" || orderType == "ALO") && orderPrice == 0 {
-			return fmt.Errorf("--price is required for %s orders", orderType)
-		}
-
 		params := protocol.PlaceOrderParams{
 			Symbol:        orderSymbol,
 			Side:          orderSide,
@@ -68,17 +64,63 @@ Examples:
 			StopLoss:      orderSL,
 			ClientOrderID: orderClientID,
 			WaitForFinal:  orderWait,
+			Dark:          orderDark,
 		}
+		if err := validatePlaceOrder(params); err != nil {
+			return err
+		}
+		if orderDryRun {
+			return json.NewEncoder(cmd.OutOrStdout()).Encode(map[string]any{
+				"dry_run": true, "env": cfg.Environment(), "account": cfg.Account(), "request": params.AddOrderMessage(),
+			})
+		}
+		requireAuth()
 		sendAndPrint(protocol.CmdPlaceOrder, params)
 		return nil
 	},
+}
+
+func validatePlaceOrder(p protocol.PlaceOrderParams) error {
+	if strings.TrimSpace(p.Symbol) == "" {
+		return fmt.Errorf("--symbol is required")
+	}
+	if p.Side != "BUY" && p.Side != "SELL" {
+		return fmt.Errorf("--side must be BUY or SELL")
+	}
+	if p.OrderType != "LIMIT" && p.OrderType != "MARKET" && p.OrderType != "ALO" {
+		return fmt.Errorf("--type must be LIMIT, MARKET or ALO")
+	}
+	if p.TimeInForce != "GTC" && p.TimeInForce != "IOC" && p.TimeInForce != "FOK" {
+		return fmt.Errorf("--tif must be GTC, IOC or FOK")
+	}
+	if p.Quantity <= 0 || math.IsNaN(p.Quantity) || math.IsInf(p.Quantity, 0) {
+		return fmt.Errorf("--qty must be a positive finite number")
+	}
+	for _, value := range []float64{p.Price, p.TakeProfit, p.StopLoss} {
+		if value < 0 || math.IsNaN(value) || math.IsInf(value, 0) {
+			return fmt.Errorf("prices must be finite and non-negative")
+		}
+	}
+	if p.OrderType == "MARKET" {
+		if p.Price != 0 {
+			return fmt.Errorf("--price must be zero for MARKET orders")
+		}
+		if p.TimeInForce == "GTC" {
+			return fmt.Errorf("MARKET orders require --tif IOC or FOK")
+		}
+	} else if p.Price == 0 {
+		return fmt.Errorf("--price is required for %s orders", p.OrderType)
+	}
+	if p.OrderType == "ALO" && p.TimeInForce != "GTC" {
+		return fmt.Errorf("ALO orders require --tif GTC")
+	}
+	return nil
 }
 
 var cancelOrderCmd = &cobra.Command{
 	Use:   "cancel",
 	Short: "Cancel an order",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		requireDaemon()
 		requireAuth()
 
 		if orderSymbol == "" || orderID == "" {
@@ -100,7 +142,6 @@ var cancelAllCmd = &cobra.Command{
 	Use:   "cancel-all",
 	Short: "Cancel all open orders",
 	Run: func(cmd *cobra.Command, args []string) {
-		requireDaemon()
 		requireAuth()
 		sendAndPrint(protocol.CmdCancelAll, protocol.CancelAllParams{})
 	},
@@ -110,7 +151,6 @@ var modifyOrderCmd = &cobra.Command{
 	Use:   "modify",
 	Short: "Modify an existing order",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		requireDaemon()
 		requireAuth()
 
 		if orderSymbol == "" || orderID == "" || orderSide == "" || orderType == "" {
@@ -135,7 +175,6 @@ var listOrdersCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List active orders",
 	Run: func(cmd *cobra.Command, args []string) {
-		requireDaemon()
 		requireAuth()
 		sendAndPrint(protocol.CmdGetOrders, protocol.GetOrdersParams{
 			Symbol: orderSymbol,
@@ -149,7 +188,6 @@ var getOrderCmd = &cobra.Command{
 	Use:   "get",
 	Short: "Get order details",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		requireDaemon()
 		requireAuth()
 		if orderID == "" || orderSymbol == "" {
 			return fmt.Errorf("required: --order-id, --symbol")
@@ -177,8 +215,10 @@ func init() {
 	}
 
 	// Place order flags
+	placeOrderCmd.Flags().BoolVar(&orderDryRun, "dry-run", false, "Validate input and preview the request offline without submitting")
+	placeOrderCmd.Flags().BoolVar(&orderDark, "dark", false, "Use private resting visibility for GTC or private-only matching for IOC/FOK")
 	placeOrderCmd.Flags().StringVar(&orderSide, "side", "", "Order side: BUY or SELL")
-	placeOrderCmd.Flags().StringVar(&orderType, "type", "LIMIT", "Order type: LIMIT, MARKET, ALO")
+	placeOrderCmd.Flags().StringVar(&orderType, "type", "", "Order type: LIMIT, MARKET, ALO")
 	placeOrderCmd.Flags().StringVar(&orderTIF, "tif", "GTC", "Time in force: GTC, IOC, FOK")
 	placeOrderCmd.Flags().Float64Var(&orderQty, "qty", 0, "Order quantity")
 	placeOrderCmd.Flags().Float64Var(&orderPrice, "price", 0, "Limit price")

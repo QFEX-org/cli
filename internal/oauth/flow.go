@@ -8,9 +8,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"html/template"
+	"io"
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"os/exec"
 	"runtime"
 	"strings"
@@ -36,7 +38,9 @@ type Config struct {
 	AuthURL  string
 	ClientID string
 	// Scopes is optional; leave nil for default scopes.
-	Scopes []string
+	Scopes    []string
+	NoBrowser bool
+	Output    io.Writer
 }
 
 // Tokens holds the credentials returned after a successful browser login.
@@ -68,7 +72,7 @@ func RunBrowserFlow(ctx context.Context, cfg Config) (Tokens, error) {
 		return Tokens{}, fmt.Errorf("generate PKCE: %w", err)
 	}
 
-	ln, err := net.Listen("tcp", fmt.Sprintf(":%d", CallbackPort))
+	ln, err := net.Listen("tcp4", fmt.Sprintf("127.0.0.1:%d", CallbackPort))
 	if err != nil {
 		return Tokens{}, fmt.Errorf(
 			"cannot listen on port %d (is another login in progress?): %w", CallbackPort, err)
@@ -77,72 +81,89 @@ func RunBrowserFlow(ctx context.Context, cfg Config) (Tokens, error) {
 	redirectURI := fmt.Sprintf("http://localhost:%d%s", CallbackPort, callbackPath)
 	authURL := buildAuthURL(cfg, state, challenge, redirectURI)
 
-	codeCh := make(chan string, 1)
-	failCh := make(chan error, 1)
-
-	mux := http.NewServeMux()
-	mux.HandleFunc(callbackPath, func(w http.ResponseWriter, r *http.Request) {
-		q := r.URL.Query()
-		if oauthErr := q.Get("error"); oauthErr != "" {
-			desc := q.Get("error_description")
-			if desc == "" {
-				desc = oauthErr
-			}
+	result := make(chan callbackResult, 1)
+	srv := &http.Server{
+		Handler:           callbackHandler(state, result),
+		ReadHeaderTimeout: 5 * time.Second,
+		IdleTimeout:       5 * time.Second,
+	}
+	go func() {
+		if err := srv.Serve(ln); err != nil && err != http.ErrServerClosed {
 			select {
-			case failCh <- fmt.Errorf("login failed: %s", desc):
+			case result <- callbackResult{err: err}:
 			default:
 			}
-			renderFailPage(w, desc)
-			return
 		}
-		if q.Get("state") != state {
-			select {
-			case failCh <- fmt.Errorf("state mismatch — possible CSRF, please retry"):
-			default:
-			}
-			renderFailPage(w, "This login link has already been used or is invalid. Please run qfex login again.")
-			return
+	}()
+	defer func() {
+		shutdown, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		if srv.Shutdown(shutdown) != nil {
+			srv.Close()
 		}
-		code := q.Get("code")
-		if code == "" {
-			select {
-			case failCh <- fmt.Errorf("no authorization code in callback"):
-			default:
-			}
-			renderFailPage(w, "No authorization code was returned. Please run qfex login again.")
-			return
-		}
-		select {
-		case codeCh <- code:
-		default:
-		}
-		renderPage(w, http.StatusOK, pageData{
-			PageTitle:   "QFEX CLI login successful",
-			Title:       "Login successful",
-			Description: "Your QFEX CLI is now authenticated.",
-			Footer:      "You may close this tab and return to your terminal.",
-		})
-	})
+	}()
 
-	srv := &http.Server{Handler: mux}
-	go srv.Serve(ln)                         //nolint:errcheck
-	defer srv.Shutdown(context.Background()) //nolint:errcheck
-
-	fmt.Printf("Opening browser for QFEX login...\n\n")
-	fmt.Printf("If the browser does not open, visit:\n  %s\n\n", authURL)
-	openBrowser(authURL)
+	if cfg.Output == nil {
+		cfg.Output = os.Stderr
+	}
+	fmt.Fprintf(cfg.Output, "Visit this URL to sign in to QFEX:\n  %s\n", authURL)
+	if !cfg.NoBrowser {
+		openBrowser(authURL)
+	}
 
 	ctx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
-
 	select {
-	case code := <-codeCh:
-		return exchangeCode(ctx, cfg, code, verifier, redirectURI)
-	case err := <-failCh:
-		return Tokens{}, err
+	case r := <-result:
+		if r.err != nil {
+			return Tokens{}, r.err
+		}
+		return exchangeCode(ctx, cfg, r.code, verifier, redirectURI)
 	case <-ctx.Done():
-		return Tokens{}, fmt.Errorf("login timed out (5 minutes)")
+		return Tokens{}, fmt.Errorf("waiting for login callback: %w", ctx.Err())
 	}
+}
+
+type callbackResult struct {
+	code string
+	err  error
+}
+
+func callbackHandler(state string, result chan<- callbackResult) http.Handler {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET "+callbackPath, func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		q := r.URL.Query()
+		// Ignore unrelated requests, including error callbacks with the wrong state.
+		if q.Get("state") != state {
+			renderFailPage(w, "This link does not match the pending login.")
+			return
+		}
+		res := callbackResult{code: q.Get("code")}
+		if q.Get("error") != "" {
+			res.err = fmt.Errorf("authorization denied or cancelled")
+		} else if res.code == "" {
+			res.err = fmt.Errorf("no authorization code in callback")
+		}
+		select {
+		case result <- res:
+		default:
+			renderFailPage(w, "A login response has already been received.")
+			return
+		}
+		if res.err != nil {
+			renderFailPage(w, res.err.Error())
+			return
+		}
+		renderPage(w, http.StatusOK, pageData{
+			PageTitle:   "QFEX CLI sign-in",
+			Title:       "Authorization received",
+			Description: "Return to your terminal to finish signing in.",
+			Footer:      "You can close this tab.",
+		})
+	})
+	return mux
 }
 
 func generatePKCE() (state, verifier, challenge string, err error) {
@@ -186,6 +207,31 @@ func exchangeCode(ctx context.Context, cfg Config, code, verifier, redirectURI s
 		"client_id":     {cfg.ClientID},
 	}
 
+	return requestTokens(ctx, cfg, form)
+}
+
+// RefreshTokens uses the same public OAuth client as the original PKCE exchange.
+func RefreshTokens(ctx context.Context, cfg Config, refreshToken string) (Tokens, error) {
+	if refreshToken == "" {
+		return Tokens{}, fmt.Errorf("missing refresh token")
+	}
+	tokens, err := requestTokens(ctx, cfg, url.Values{
+		"grant_type":    {"refresh_token"},
+		"refresh_token": {refreshToken},
+		"client_id":     {cfg.ClientID},
+	})
+	if err == nil && tokens.RefreshToken == "" {
+		tokens.RefreshToken = refreshToken
+	}
+	return tokens, err
+}
+
+var tokenClient = &http.Client{
+	Timeout:       15 * time.Second,
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+func requestTokens(ctx context.Context, cfg Config, form url.Values) (Tokens, error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		cfg.AuthURL+"/auth/v1/oauth/token",
 		strings.NewReader(form.Encode()))
@@ -194,7 +240,7 @@ func exchangeCode(ctx context.Context, cfg Config, code, verifier, redirectURI s
 	}
 	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
 
-	resp, err := http.DefaultClient.Do(req)
+	resp, err := tokenClient.Do(req)
 	if err != nil {
 		return Tokens{}, fmt.Errorf("token request: %w", err)
 	}
@@ -205,13 +251,12 @@ func exchangeCode(ctx context.Context, cfg Config, code, verifier, redirectURI s
 		RefreshToken string `json:"refresh_token"`
 		ExpiresIn    int    `json:"expires_in"`
 		Error        string `json:"error"`
-		ErrorDesc    string `json:"error_description"`
 	}
 	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
 		return Tokens{}, fmt.Errorf("decode token response (HTTP %d): %w", resp.StatusCode, err)
 	}
-	if payload.Error != "" {
-		return Tokens{}, fmt.Errorf("token exchange failed: %s: %s", payload.Error, payload.ErrorDesc)
+	if resp.StatusCode != http.StatusOK || payload.Error != "" {
+		return Tokens{}, fmt.Errorf("OAuth token request rejected (HTTP %d)", resp.StatusCode)
 	}
 	if payload.AccessToken == "" {
 		return Tokens{}, fmt.Errorf("no access_token in response (HTTP %d)", resp.StatusCode)
@@ -277,12 +322,11 @@ var callbackPageTemplate = template.Must(template.New("callback-page").Parse(`<!
 </body>
 </html>`))
 
-// AuthURLForEnv returns the auth server URL for the given environment.
-func AuthURLForEnv(env string) string {
+func ForEnv(env string) Config {
 	if env == "uat" {
-		return UATAuthURL
+		return Config{AuthURL: UATAuthURL, ClientID: UATClientID}
 	}
-	return ProdAuthURL
+	return Config{AuthURL: ProdAuthURL, ClientID: ProdClientID}
 }
 
 // EmailFromToken decodes the JWT payload and returns the email claim, or an
@@ -321,67 +365,24 @@ func jwtClaim(token, key string) string {
 	return val
 }
 
-// IsTokenExpired returns true when the JWT access token is expired or within
-// 60 seconds of expiring, or if it cannot be parsed.
-func IsTokenExpired(accessToken string) bool {
-	parts := strings.Split(accessToken, ".")
+// TokenExpiry only decodes the expiry hint. The server authenticates the token.
+func TokenExpiry(token string) time.Time {
+	parts := strings.Split(token, ".")
 	if len(parts) != 3 {
-		return true
+		return time.Time{}
 	}
 	payload, err := base64.RawURLEncoding.DecodeString(parts[1])
-	if err != nil {
-		return true
-	}
 	var claims struct {
 		Exp int64 `json:"exp"`
 	}
-	if err := json.Unmarshal(payload, &claims); err != nil || claims.Exp == 0 {
-		return true
+	if err != nil || json.Unmarshal(payload, &claims) != nil || claims.Exp == 0 {
+		return time.Time{}
 	}
-	return time.Now().Add(60*time.Second).Unix() >= claims.Exp
+	return time.Unix(claims.Exp, 0).UTC()
 }
 
-// RefreshTokens exchanges a refresh token for a new access + refresh token pair.
-func RefreshTokens(ctx context.Context, authURL, refreshToken string) (Tokens, error) {
-	form := url.Values{
-		"grant_type":    {"refresh_token"},
-		"refresh_token": {refreshToken},
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		authURL+"/auth/v1/token?grant_type=refresh_token",
-		strings.NewReader(form.Encode()))
-	if err != nil {
-		return Tokens{}, fmt.Errorf("create refresh request: %w", err)
-	}
-	req.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		return Tokens{}, fmt.Errorf("refresh request: %w", err)
-	}
-	defer resp.Body.Close()
-
-	var payload struct {
-		AccessToken  string `json:"access_token"`
-		RefreshToken string `json:"refresh_token"`
-		ExpiresIn    int    `json:"expires_in"`
-		Error        string `json:"error"`
-		ErrorDesc    string `json:"error_description"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&payload); err != nil {
-		return Tokens{}, fmt.Errorf("decode refresh response (HTTP %d): %w", resp.StatusCode, err)
-	}
-	if payload.Error != "" {
-		return Tokens{}, fmt.Errorf("token refresh failed: %s: %s", payload.Error, payload.ErrorDesc)
-	}
-	if payload.AccessToken == "" {
-		return Tokens{}, fmt.Errorf("no access_token in refresh response (HTTP %d)", resp.StatusCode)
-	}
-	return Tokens{
-		AccessToken:  payload.AccessToken,
-		RefreshToken: payload.RefreshToken,
-		ExpiresIn:    payload.ExpiresIn,
-	}, nil
+func IsTokenExpired(token string) bool {
+	return !TokenExpiry(token).After(time.Now().Add(time.Minute))
 }
 
 func openBrowser(u string) {
@@ -397,5 +398,8 @@ func openBrowser(u string) {
 	default:
 		return
 	}
-	exec.Command(cmd, args...).Start() //nolint:errcheck
+	browser := exec.Command(cmd, args...)
+	if browser.Start() == nil {
+		go browser.Wait()
+	}
 }

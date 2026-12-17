@@ -8,7 +8,9 @@
 
 A command-line interface for the [QFEX](https://qfex.com) perpetual futures exchange. Built for both humans and AI agents.
 
-All output is JSON. Every command is stateless from the caller's perspective — a background daemon manages WebSocket connections.
+Market and account queries return JSON. Watch commands stream one JSON value per line. CSV exports and text utilities such as `market symbols` keep their native formats. The CLI sends prompts and diagnostics to stderr.
+
+A background daemon manages WebSocket connections. REST commands and order previews work without it.
 
 **Docs:** [CLI reference](https://docs.qfex.com/api-reference/cli) · [API key setup](https://docs.qfex.com/api-reference/introduction) · [Trading strategies](STRATEGIES.md)
 
@@ -120,13 +122,13 @@ qfex market orderbook AAPL-USD
 qfex market trades AAPL-USD
 ```
 
-To place orders or view account data, log in first:
+Preview an order offline, then try the test environment with a UAT account.
 
 ```sh
-qfex login   # opens browser — or use --api-key for key-based login
-
-qfex order place --symbol AAPL-USD --side BUY --type MARKET --tif IOC --qty 1
-qfex account balance
+qfex order place --symbol AAPL-USD --side BUY --type MARKET --tif IOC --qty 1 --dry-run
+qfex login --env uat
+qfex auth status
+qfex account snapshot
 ```
 
 ---
@@ -160,37 +162,55 @@ The daemon maintains persistent WebSocket connections and caches state. The CLI 
 
 ## Authentication
 
-### Browser login (recommended)
+### Browser login
 
 ```sh
 qfex login
+qfex login --env uat --account primary
+qfex login --env prod --no-browser
 ```
 
-Opens your browser to sign in with your QFEX account (Google or email). After authorising, the CLI receives a JWT and saves it locally. The daemon is restarted automatically to apply the new credentials.
+The environment prompt defaults to your current environment, initially production. Choose `uat` for testing. With `--no-browser`, open the displayed link yourself. The browser needs access to the CLI's local callback at `http://localhost:57423/callback`. For a remote machine, forward that port over SSH or use an API key.
+
+The CLI checks the credentials and lists available subaccounts. Choose an account at the prompt or pass `--account primary` or `--account <id>`. A failed credential check or cancelled selection leaves the previous login intact. After saving credentials, the CLI restarts the daemon and waits for trade authentication. If that step fails, the error explains that the credentials were saved.
+
+The CLI and daemon coordinate automatic browser-token refresh. If your authorization expires or is revoked, run `qfex login` again.
 
 ### API key login
 
+Generate the key pair in QFEX Developer Settings. See [API keys](https://docs.qfex.com/api-reference/api-keys). The interactive prompt hides your secret.
+
 ```sh
 qfex login --api-key
+
+# Read one line from a protected file or pipe a secret manager's output.
+qfex login --env uat --api-key --public-key "$QFEX_PUBLIC_KEY" --secret-stdin --no-daemon < /path/to/secret
 ```
 
-Prompts for a public key and secret key instead of opening the browser. Use this in headless environments or if you prefer key-based auth.
+`--secret-stdin` requires an explicit environment and public key. It uses the default account unless you supply `--account`. A restricted key that cannot list subaccounts uses its own default scope, shown as `key_default`. Omit `--account` for these keys.
 
-To generate API keys: sign in at [qfex.com](https://qfex.com), navigate to Developer Settings, and click "Generate public and secret API Keys". Full instructions at [docs.qfex.com/api-reference/introduction](https://docs.qfex.com/api-reference/introduction).
+`--no-daemon` works with both login methods. It stops any existing daemon after login and leaves it off until you request a WebSocket command. REST commands such as `account snapshot` can run immediately.
 
-### Logout
+### Session status and logout
 
 ```sh
+qfex auth status
+qfex account subaccounts current
+qfex account subaccounts list
+qfex account subaccounts select <account-id>
+qfex account subaccounts select primary
 qfex logout
 ```
 
-Removes all stored credentials (JWT or API keys) from the local config.
+`auth status` reads local settings and queries a running daemon. It never starts the daemon or refreshes credentials. `configured` reports whether credentials are stored. `trade_authed` requires an authenticated daemon for the same login, environment and account. Browser sessions also show token expiry and whether a refresh is due.
+
+Login, status and logout each write one JSON object to stdout. `qfex auth login` and `qfex auth logout` are also supported. Logout clears local credentials and the selected account and stops the daemon. It preserves your environment. Revoke keys separately in QFEX Developer Settings.
 
 ---
 
 ## Configuration
 
-Credentials are saved to `~/.config/qfex/config.yaml` (mode `0600`). After a browser login:
+Credentials are stored in plaintext at `~/.config/qfex/config.yaml` with owner-only permissions (`0600`). Keep the file private. The CLI also saves a local login identifier and any account selection. A browser login includes these fields.
 
 ```yaml
 access_token: eyJhbGci...   # JWT — set by browser login
@@ -198,7 +218,7 @@ refresh_token: ...
 env: prod                   # "prod" (default) or "uat"
 ```
 
-After an API key login:
+An API key login includes these fields.
 
 ```yaml
 public_key: qfex_pub_xxxxx
@@ -222,7 +242,7 @@ The CLI connects to production by default. Select the environment during `qfex l
 | `prod` (default) | `wss://trade.qfex.com/` | `wss://mds.qfex.com/` |
 | `uat` | `wss://trade.qfex.io/` | `wss://mds.qfex.io/` |
 
-To switch environments, run `qfex login` again.
+To switch environments, run `qfex login --env uat` or `qfex login --env prod`. When signed out, use `qfex env uat --restart` or `qfex env prod --restart`.
 
 **Paths used:**
 
@@ -289,13 +309,16 @@ qfex market open-interest AAPL-USD
 # REST endpoints (no daemon required)
 qfex market refdata                         # All symbol reference data
 qfex market refdata --ticker AAPL-USD
-qfex market metrics                         # Mark price, volume, OI for all symbols
+qfex market metrics                         # Contract data for all symbols
+qfex market metrics --symbol AAPL-USD       # Last/index prices, funding, volume and open interest
+qfex market leverage --symbol AAPL-USD      # Public leverage tiers and position limits
+qfex market funding-schedules --symbol AAPL-USD
 qfex market candles-history AAPL-USD --resolution 1MIN --from 2024-01-01T00:00:00Z --to 2024-01-02T00:00:00Z
 qfex market funding-history AAPL-USD --interval 60 --from 2024-01-01T00:00:00Z --to 2024-01-02T00:00:00Z
 qfex market oi-history AAPL-USD --interval 60 --from 2024-01-01T00:00:00Z --to 2024-01-02T00:00:00Z
 qfex market long-short AAPL-USD --interval 1h --from 2024-01-01T00:00:00Z --to 2024-01-02T00:00:00Z
 qfex market taker-volume AAPL-USD --interval 60 --from 2024-01-01T00:00:00Z --to 2024-01-02T00:00:00Z
-qfex market underlier AAPL-USD --interval 1h --from 2024-01-01T00:00:00Z --to 2024-01-02T00:00:00Z
+qfex market underlier-history AAPL-USD --interval 1h --from 2024-01-01T00:00:00Z --to 2024-01-02T00:00:00Z
 qfex market settlement-calendar
 qfex market settlement-prices
 ```
@@ -314,9 +337,14 @@ qfex market settlement-prices
 
 ### Orders
 
-Requires credentials.
+Use `--dry-run` to validate order fields and inspect the request offline. It skips exchange checks such as tick size, available margin and market hours. Live commands require credentials.
+
+For a private order, add `--dark`. On GTC orders any resting quantity is private. IOC and FOK orders with this flag match only private liquidity. See [order entry](https://docs.qfex.com/websocket/channels/trade/add_order).
 
 ```sh
+# Preview a private limit order without placing it
+qfex order place --symbol AAPL-USD --side BUY --type LIMIT --tif GTC --qty 1 --price 200 --dark --dry-run
+
 # Place a limit order
 qfex order place --symbol AAPL-USD --side BUY --type LIMIT --tif GTC --qty 1 --price 200
 
@@ -467,8 +495,14 @@ qfex position close --symbol AAPL-USD --client-order-id my-close-001
 Requires credentials.
 
 ```sh
-# Account balance
+# Live balance over the trade WebSocket
 qfex account balance
+
+# REST queries work without the daemon
+qfex account snapshot                       # Selected account's balance and positions
+qfex account equity --duration 1m           # Selected account, 1d/1w/1m/ytd/all
+qfex account volume --range 1w --symbol AAPL-USD,TSLA-USD  # Across all accounts
+qfex account subaccounts balances           # Equity and available balance by account
 
 # Fee tiers
 qfex account fees
@@ -517,6 +551,8 @@ Requires credentials. No daemon required.
 # Filled/closed orders
 qfex history orders
 qfex history orders --symbol AAPL-USD --limit 50
+qfex history orders --side BUY --order-type LIMIT --status CANCELLED
+qfex history orders --order-id 5b309929-206f-40ec-804d-cbe46e81afc1
 
 # Historic TWAP orders
 qfex history twaps
@@ -593,6 +629,7 @@ qfex watch orderbook AAPL-USD
 qfex watch trades AAPL-USD
 qfex watch mark-price AAPL-USD
 qfex watch funding-rate AAPL-USD
+qfex watch open-interest AAPL-USD
 
 # Candles (all intervals, or a specific one)
 qfex watch candles AAPL-USD
@@ -689,12 +726,11 @@ source <(qfex completion bash)
 
 ## Troubleshooting
 
-**Daemon won't start:**
-```sh
-cat ~/.local/share/qfex/daemon.log
-```
+**After upgrading** run `qfex daemon restart` to replace an older running daemon. New versions restrict daemon logs to the owner and omit authentication payloads. Older entries in `~/.local/share/qfex/daemon.log` can contain credentials. Keep that file private and review it before sharing diagnostics.
 
-**Not authenticated (trading commands fail):**
+**Trading authentication**
+
+- Use `qfex auth status` to check the active account, environment and daemon session
 - Run `qfex login` — the daemon restarts automatically with the new credentials
 - Run `qfex daemon status` — `trade_authed` should be `true`
 

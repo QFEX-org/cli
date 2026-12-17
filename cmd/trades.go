@@ -23,7 +23,6 @@ var listTradesCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List user trade history",
 	Run: func(cmd *cobra.Command, args []string) {
-		requireDaemon()
 		requireAuth()
 		sendAndPrint(protocol.CmdGetUserTrades, protocol.GetUserTradesParams{
 			Limit:   tradesLimit,

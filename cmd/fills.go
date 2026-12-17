@@ -19,7 +19,6 @@ var listFillsCmd = &cobra.Command{
 	Short: "List your recent private fills",
 	Long:  `List your recently executed fills (private executions from the Trade WS). The daemon caches the most recent 200 fills. For public trade data, use 'qfex watch trades <symbol>'.`,
 	Run: func(cmd *cobra.Command, args []string) {
-		requireDaemon()
 		requireAuth()
 		sendAndPrint(protocol.CmdGetFills, protocol.GetFillsParams{Limit: fillsLimit, Symbol: fillsSymbol})
 	},

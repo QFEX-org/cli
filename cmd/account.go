@@ -3,8 +3,10 @@ package cmd
 import (
 	"encoding/json"
 	"fmt"
+	"net/http"
 	"net/url"
 	"os"
+	"slices"
 	"strconv"
 	"strings"
 
@@ -46,7 +48,6 @@ var balanceCmd = &cobra.Command{
 	Use:   "balance",
 	Short: "Get account balance",
 	Run: func(cmd *cobra.Command, args []string) {
-		requireDaemon()
 		requireAuth()
 		sendAndPrint(protocol.CmdGetBalance, nil)
 	},
@@ -56,7 +57,6 @@ var getLeverageCmd = &cobra.Command{
 	Use:   "get",
 	Short: "Get current leverage settings",
 	Run: func(cmd *cobra.Command, args []string) {
-		requireDaemon()
 		requireAuth()
 		sendAndPrint(protocol.CmdGetLeverage, protocol.GetLeverageParams{
 			Limit:  levLimit,
@@ -69,7 +69,6 @@ var setLeverageCmd = &cobra.Command{
 	Use:   "set",
 	Short: "Set leverage for a symbol",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		requireDaemon()
 		requireAuth()
 		if levSymbol == "" || levLeverage == 0 {
 			return fmt.Errorf("required: --symbol, --leverage")
@@ -86,7 +85,6 @@ var getAvailableLeverageCmd = &cobra.Command{
 	Use:   "available",
 	Short: "Get available leverage levels",
 	Run: func(cmd *cobra.Command, args []string) {
-		requireDaemon()
 		requireAuth()
 		sendAndPrint(protocol.CmdGetAvailableLeverage, protocol.GetLeverageParams{
 			Limit:  levLimit,
@@ -180,7 +178,6 @@ var cancelOnDisconnectCmd = &cobra.Command{
 	Short: "Enable or disable cancel-on-disconnect",
 	Long:  `When enabled, all open orders will be cancelled if the connection drops.`,
 	RunE: func(cmd *cobra.Command, args []string) error {
-		requireDaemon()
 		requireAuth()
 		enabled, _ := cmd.Flags().GetBool("enable")
 		sendAndPrint(protocol.CmdCancelOnDisconnect, protocol.CancelOnDisconnectParams{Enable: enabled})
@@ -251,7 +248,7 @@ var selectSubaccountCmd = &cobra.Command{
 		}
 
 		if selected != "" {
-			subaccounts, err := fetchSubaccountIDs()
+			subaccounts, err := fetchSubaccountIDs(cfg)
 			if err != nil {
 				return err
 			}
@@ -260,13 +257,25 @@ var selectSubaccountCmd = &cobra.Command{
 			}
 		}
 
+		if cfg.KeyDefault && selected == "" {
+			return fmt.Errorf("this API key uses its own default account, primary access could not be verified")
+		}
 		if cfg.SelectedSubaccount == selected {
 			fmt.Print(currentSubaccountOutput())
 			return nil
 		}
 
-		cfg.SelectedSubaccount = selected
-		if err := config.Save(cfg); err != nil {
+		if !cfg.HasCredentials() {
+			return fmt.Errorf("run 'qfex login' first")
+		}
+		if err := config.Update(func(current *config.Config) error {
+			if current.LoginID != cfg.LoginID || !current.HasCredentials() {
+				return fmt.Errorf("login changed, retry account selection")
+			}
+			current.SelectedSubaccount = selected
+			*cfg = *current
+			return nil
+		}); err != nil {
 			return fmt.Errorf("saving config: %w", err)
 		}
 		if err := restartDaemonIfRunning(cmd); err != nil {
@@ -277,9 +286,45 @@ var selectSubaccountCmd = &cobra.Command{
 	},
 }
 
+func accountHistory(name, description, path, filter string, periods []string, aggregate bool) *cobra.Command {
+	var period, symbol string
+	cmd := &cobra.Command{
+		Use: name, Short: description, Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			if !slices.Contains(periods, period) {
+				return fmt.Errorf("--%s must be one of %s", filter, strings.Join(periods, ", "))
+			}
+			params := url.Values{filter: {period}}
+			if symbol != "" {
+				params.Set("symbol", symbol)
+			}
+			return printLookup(cmd, path, params, true, !aggregate)
+		},
+	}
+	cmd.Flags().StringVar(&period, filter, "1w", "History window ("+strings.Join(periods, ", ")+")")
+	if aggregate {
+		cmd.Flags().StringVar(&symbol, "symbol", "", "Filter by symbol or a comma-separated list")
+	}
+	return cmd
+}
+
 func init() {
 	rootCmd.AddCommand(accountCmd)
 	accountCmd.AddCommand(balanceCmd)
+	accountCmd.AddCommand(&cobra.Command{
+		Use: "snapshot", Short: "Get balance and positions together over REST", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return printLookup(cmd, "/user/positions", nil, true, true)
+		},
+	})
+	accountCmd.AddCommand(accountHistory("equity", "Equity history for the selected account", "/user/account-equity", "duration", []string{"1d", "1w", "1m", "ytd", "all"}, false))
+	accountCmd.AddCommand(accountHistory("volume", "Trading volume across all accounts", "/user/volume", "range", []string{"1w", "1m", "ytd", "all"}, true))
+	subaccountsCmd.AddCommand(&cobra.Command{
+		Use: "balances", Short: "List equity and available balance for accessible accounts", Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return printLookup(cmd, "/user/subaccounts/balance", nil, true, false)
+		},
+	})
 	accountCmd.AddCommand(depositCmd)
 	accountCmd.AddCommand(leverageCmd)
 	accountCmd.AddCommand(subaccountsCmd)
@@ -321,23 +366,26 @@ type subaccountsResponse struct {
 	AccountIDs []string `json:"account_ids"`
 }
 
-func fetchSubaccountIDs() ([]string, error) {
-	raw := apiGetWithAccountSelection("/user/subaccounts", nil, true, false)
+func fetchSubaccountIDs(c *config.Config) ([]string, error) {
+	raw, err := requestJSON(c, http.MethodGet, c.APIURL()+"/user/subaccounts", nil, true, false)
+	if err != nil {
+		return nil, err
+	}
 	var resp subaccountsResponse
 	if err := json.Unmarshal(raw, &resp); err != nil {
 		return nil, fmt.Errorf("parse subaccounts response: %w", err)
 	}
 	if resp.AccountIDs == nil {
-		return []string{}, nil
+		return nil, fmt.Errorf("subaccounts response missing account_ids")
 	}
 	return resp.AccountIDs, nil
 }
 
 func currentSubaccountOutput() string {
-	if cfg == nil || !cfg.HasSelectedSubaccount() {
+	if cfg == nil {
 		return "primary\n"
 	}
-	return cfg.SelectedSubaccount + "\n"
+	return cfg.Account() + "\n"
 }
 
 func validateSubaccountTransferInput(from, to string, amount float64) error {

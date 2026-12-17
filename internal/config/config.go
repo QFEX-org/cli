@@ -5,13 +5,17 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"syscall"
 
 	"gopkg.in/yaml.v3"
 )
 
 type Config struct {
-	PublicKey string `yaml:"public_key"`
-	SecretKey string `yaml:"secret_key"`
+	// LoginID is a local, non-secret generation marker. It survives token rotation.
+	LoginID    string `yaml:"login_id,omitempty"`
+	PublicKey  string `yaml:"public_key,omitempty"`
+	SecretKey  string `yaml:"secret_key,omitempty"`
+	KeyDefault bool   `yaml:"key_default,omitempty"`
 
 	// JWT auth — set by `qfex login` (browser OAuth flow).
 	// Takes precedence over PublicKey/SecretKey when present.
@@ -62,6 +66,23 @@ func (c *Config) BankerURL() string {
 
 func (c *Config) APIURL() string {
 	return "https://api." + c.domain()
+}
+
+func (c *Config) Environment() string {
+	if c.IsUAT() {
+		return "uat"
+	}
+	return "prod"
+}
+
+func (c *Config) Account() string {
+	if c.HasSelectedSubaccount() {
+		return c.SelectedSubaccount
+	}
+	if c.KeyDefault {
+		return "key_default"
+	}
+	return "primary"
 }
 
 func (c *Config) IsUAT() bool {
@@ -129,17 +150,64 @@ func Load() (*Config, error) {
 	if err := yaml.Unmarshal(data, &cfg); err != nil {
 		return nil, fmt.Errorf("parsing config: %w", err)
 	}
+	if cfg.Env != "" && cfg.Env != "prod" && cfg.Env != "uat" {
+		return nil, fmt.Errorf("invalid environment in %s (expected prod or uat)", path)
+	}
 	return &cfg, nil
 }
 
 func Save(cfg *Config) error {
-	dir := Dir()
-	if err := os.MkdirAll(dir, 0700); err != nil {
+	return Update(func(current *Config) error {
+		*current = *cfg
+		return nil
+	})
+}
+
+// Update holds a separate lock across read/modify/write, including refresh-token
+// rotation. The config inode itself changes on every successful write.
+func Update(change func(*Config) error) error {
+	if err := os.MkdirAll(Dir(), 0700); err != nil {
 		return fmt.Errorf("creating config dir: %w", err)
 	}
-	data, err := yaml.Marshal(cfg)
+	lock, err := os.OpenFile(Path()+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(Path(), data, 0600)
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
+		return err
+	}
+
+	current, err := Load()
+	if err != nil {
+		return err
+	}
+	if err := change(current); err != nil {
+		return err
+	}
+	data, err := yaml.Marshal(current)
+	if err != nil {
+		return err
+	}
+
+	tmp, err := os.CreateTemp(Dir(), ".config-*")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	_, writeErr := tmp.Write(data)
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	if writeErr != nil {
+		return writeErr
+	}
+	return os.Rename(tmp.Name(), Path())
+}
+
+func (c *Config) ClearCredentials() {
+	c.PublicKey, c.SecretKey = "", ""
+	c.KeyDefault = false
+	c.AccessToken, c.RefreshToken = "", ""
+	c.LoginID, c.UserID, c.SelectedSubaccount = "", "", ""
 }

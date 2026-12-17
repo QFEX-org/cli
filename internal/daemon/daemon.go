@@ -37,9 +37,24 @@ func (d *Daemon) Run(ctx context.Context) error {
 	ctx, cancel := context.WithCancel(ctx)
 	defer cancel()
 
+	// Two CLI processes can auto-start at the same time. Never unlink the
+	// socket of a live daemon and leave an authenticated process unreachable.
+	if err := os.MkdirAll(config.DataDir(), 0700); err != nil {
+		return err
+	}
+	lock, err := os.OpenFile(d.srv.socketPath+".lock", os.O_CREATE|os.O_RDWR|syscall.O_NOFOLLOW, 0600)
+	if err != nil {
+		return fmt.Errorf("opening daemon lock: %w", err)
+	}
+	defer lock.Close()
+	if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
+		return fmt.Errorf("locking daemon socket: %w", err)
+	}
+
 	// Handle SIGTERM / SIGINT
 	sigCh := make(chan os.Signal, 1)
 	signal.Notify(sigCh, syscall.SIGTERM, syscall.SIGINT)
+	defer signal.Stop(sigCh)
 	go func() {
 		select {
 		case <-sigCh:
@@ -121,6 +136,10 @@ func (d *Daemon) getCurrentValue(stream, symbol, interval string) []byte {
 		if v := d.state.getFundingRate(symbol); v != nil {
 			return mustMarshal(v)
 		}
+	case protocol.StreamOpenInterest:
+		if v := d.state.getOpenInterest(symbol); v != nil {
+			return mustMarshal(v)
+		}
 	case protocol.StreamUnderlier:
 		if v := d.state.getUnderlierPrice(symbol); v != nil {
 			return mustMarshal(v)
@@ -143,10 +162,7 @@ func (d *Daemon) getCurrentValue(stream, symbol, interval string) []byte {
 }
 
 func writePID() error {
-	if err := os.MkdirAll(config.DataDir(), 0755); err != nil {
-		return err
-	}
-	return os.WriteFile(config.PIDPath(), []byte(fmt.Sprintf("%d\n", os.Getpid())), 0644)
+	return os.WriteFile(config.PIDPath(), []byte(fmt.Sprintf("%d\n", os.Getpid())), 0600)
 }
 
 func removePID() {

@@ -1,6 +1,7 @@
 package cmd
 
 import (
+	"bytes"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -43,8 +44,8 @@ var rootCmd = &cobra.Command{
 			} else {
 				fmt.Fprintf(os.Stderr, "Logged in\n\n")
 			}
-		} else if cfg.PublicKey != "" {
-			fmt.Fprintf(os.Stderr, "Logged in   public key: %s\n\n", cfg.PublicKey)
+		} else if cfg.HasCredentials() {
+			fmt.Fprint(os.Stderr, "API key configured\n\n")
 		} else {
 			fmt.Fprintf(os.Stderr, "Not logged in  run 'qfex login' to authenticate\n\n")
 		}
@@ -95,10 +96,14 @@ func initConfig() {
 	var err error
 	cfg, err = config.Load()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Warning: could not load config: %v\n", err)
-		cfg = &config.Config{}
+		exitWithError(err)
 	}
 	cli = client.New(config.SocketPath())
+}
+
+func exitWithError(err error) {
+	fmt.Fprintf(os.Stderr, "Error: %v\n", err)
+	os.Exit(1)
 }
 
 // mustSend sends a command to the daemon and exits on error.
@@ -117,17 +122,11 @@ func mustSend(cmd string, params any) json.RawMessage {
 
 // printJSON prints JSON data, pretty-printed.
 func printJSON(data json.RawMessage) {
-	var v any
-	if err := json.Unmarshal(data, &v); err != nil {
-		fmt.Println(string(data))
-		return
+	var out bytes.Buffer
+	if err := json.Indent(&out, data, "", "  "); err != nil {
+		exitWithError(err)
 	}
-	out, err := json.MarshalIndent(v, "", "  ")
-	if err != nil {
-		fmt.Println(string(data))
-		return
-	}
-	fmt.Println(string(out))
+	fmt.Println(out.String())
 }
 
 // printResult prints command output as pretty JSON.
@@ -147,26 +146,19 @@ func requireDaemon() {
 		return
 	}
 	fmt.Fprintln(os.Stderr, "Starting daemon...")
-	if err := runDaemonStart(rootCmd, nil); err != nil {
-		fmt.Fprintf(os.Stderr, "Error: failed to start daemon: %v\n", err)
-		os.Exit(1)
+	if _, err := startDaemon(); err != nil {
+		exitWithError(fmt.Errorf("starting daemon: %w", err))
 	}
 }
 
-// requireAuth checks that the daemon is authenticated for trading.
+// requireAuth fails before sending private commands to a stale or unauthenticated daemon.
 func requireAuth() {
-	resp, err := cli.Send(rootCmd.Context(), protocol.CmdStatus, nil)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+	if !cfg.HasCredentials() {
+		exitWithError(fmt.Errorf("no credentials configured, run 'qfex login'"))
 	}
-	if !resp.OK {
-		return
+	requireDaemon()
+	if err := waitForTrade(rootCmd.Context()); err != nil {
+		exitWithError(err)
 	}
-	var status struct {
-		TradeAuthed bool `json:"trade_authed"`
-	}
-	if json.Unmarshal(resp.Data, &status) == nil && !status.TradeAuthed {
-		fmt.Fprintf(os.Stderr, "Warning: not authenticated to trading API\nRun 'qfex login' or set credentials in %s, then restart the daemon\n", config.Path())
-	}
+	cli = cli.ForSession(protocol.Session{Env: cfg.Environment(), Account: cfg.Account(), LoginID: cfg.LoginID})
 }

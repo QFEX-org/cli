@@ -26,9 +26,10 @@ var marketCmd = &cobra.Command{
 }
 
 var (
-	marketDepth    int
-	marketLimit    int
-	candleInterval string
+	marketDepth     int
+	marketLimit     int
+	settlementLimit int
+	candleInterval  string
 
 	// REST-only flags
 	marketFrom       string
@@ -89,16 +90,16 @@ var candlesCmd = &cobra.Command{
 Available intervals: 1MIN, 5MINS, 15MINS, 1HOUR, 4HOURS, 1DAY`,
 	Args:              cobra.ExactArgs(1),
 	ValidArgsFunction: symbolCompletion,
-	Run: func(cmd *cobra.Command, args []string) {
-		requireDaemon()
+	RunE: func(cmd *cobra.Command, args []string) error {
 		if candleInterval == "" {
-			fmt.Println("Error: --interval is required")
-			return
+			return fmt.Errorf("--interval is required")
 		}
+		requireDaemon()
 		sendAndPrint(protocol.CmdGetCandles, protocol.GetCandlesParams{
 			Symbol:   args[0],
 			Interval: candleInterval,
 		})
+		return nil
 	},
 }
 
@@ -148,12 +149,21 @@ var refdataCmd = &cobra.Command{
 	},
 }
 
-var metricsCmd = &cobra.Command{
-	Use:   "metrics",
-	Short: "Get symbol metrics (mark price, volume, open interest)",
-	Run: func(cmd *cobra.Command, args []string) {
-		printResult(apiGet("/symbols/metrics", nil, false))
-	},
+func marketLookup(name, description, path, filter string) *cobra.Command {
+	var symbol string
+	cmd := &cobra.Command{
+		Use: name, Short: description, Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			params := url.Values{}
+			if symbol != "" {
+				params.Set(filter, symbol)
+			}
+			return printLookup(cmd, path, params, false, false)
+		},
+	}
+	cmd.Flags().StringVar(&symbol, "symbol", "", "Filter to one trading symbol")
+	_ = cmd.RegisterFlagCompletionFunc("symbol", symbolCompletion)
+	return cmd
 }
 
 var candlesHistoryCmd = &cobra.Command{
@@ -239,8 +249,8 @@ var settlementPricesCmd = &cobra.Command{
 		if marketEnd != "" {
 			params.Set("end", marketEnd)
 		}
-		if marketLimit > 0 {
-			params.Set("limit", strconv.Itoa(marketLimit))
+		if settlementLimit > 0 {
+			params.Set("limit", strconv.Itoa(settlementLimit))
 		}
 		printResult(apiGet("/settlement-prices", params, false))
 	},
@@ -325,7 +335,11 @@ func init() {
 
 	// REST commands (no daemon required)
 	marketCmd.AddCommand(refdataCmd)
-	marketCmd.AddCommand(metricsCmd)
+	marketCmd.AddCommand(
+		marketLookup("metrics", "Contract prices, volume, funding and open interest", "/md/contracts", "symbol"),
+		marketLookup("leverage", "Public leverage tiers and position limits", "/leverage", "ticker"),
+		marketLookup("funding-schedules", "Weekly funding accrual schedules", "/funding-schedules", "ticker"),
+	)
 	marketCmd.AddCommand(candlesHistoryCmd)
 	marketCmd.AddCommand(fundingHistoryCmd)
 	marketCmd.AddCommand(oiHistoryCmd)
@@ -360,7 +374,7 @@ func init() {
 	settlementPricesCmd.Flags().StringVar(&marketTicker, "symbol", "", "Filter by symbol")
 	settlementPricesCmd.Flags().StringVar(&marketStart, "start", "", "Start time in ISO 8601")
 	settlementPricesCmd.Flags().StringVar(&marketEnd, "end", "", "End time in ISO 8601")
-	settlementPricesCmd.Flags().IntVar(&marketLimit, "limit", 0, "Max results (default 100, max 1000)")
+	settlementPricesCmd.Flags().IntVar(&settlementLimit, "limit", 0, "Max results (default 100, max 1000)")
 
 	longShortCmd.Flags().StringVar(&marketInterval, "interval", "", "Time interval (e.g. 1h, 4h, 1d)")
 	longShortCmd.Flags().StringVar(&marketFrom, "from", "", "Start time in ISO 8601")

@@ -13,7 +13,6 @@ import (
 	"github.com/QFEX-org/cli/internal/auth"
 	"github.com/QFEX-org/cli/internal/build"
 	"github.com/QFEX-org/cli/internal/config"
-	"github.com/QFEX-org/cli/internal/oauth"
 	"github.com/gorilla/websocket"
 )
 
@@ -28,6 +27,7 @@ type tradeMessage struct {
 	Contents     json.RawMessage `json:"contents,omitempty"`
 
 	// Direct response keys
+	GetOrderResponse          json.RawMessage `json:"get_order_response,omitempty"`
 	Authenticated             *bool           `json:"authenticated,omitempty"`
 	Subscribed                *string         `json:"subscribed,omitempty"`
 	Unsubscribed              *string         `json:"unsubscribed,omitempty"`
@@ -45,45 +45,13 @@ type tradeMessage struct {
 	Err                       json.RawMessage `json:"err,omitempty"`
 }
 
-// terminalOrderStatuses are order statuses that are final (not ACK).
-var terminalOrderStatuses = map[string]bool{
-	"FILLED":                               true,
-	"CANCELLED":                            true,
-	"CANCELLED_STP":                        true,
-	"REJECTED":                             true,
-	"NO_SUCH_ORDER":                        true,
-	"INVALID_ORDER_TYPE":                   true,
-	"BAD_SYMBOL":                           true,
-	"PRICE_LESS_THAN_MIN_PRICE":            true,
-	"PRICE_GREATER_THAN_MAX_PRICE":         true,
-	"CANNOT_MODIFY_PARTIAL_FILL":           true,
-	"FAILED_MARGIN_CHECK":                  true,
-	"INVALID_TICK_SIZE_PRECISION_PRICE":    true,
-	"INVALID_TICK_SIZE_PRECISION_QUANTITY": true,
-	"QUANTITY_LESS_THAN_MIN_QUANTITY":      true,
-	"QUANTITY_GREATER_THAN_MAX_QUANTITY":   true,
-	"INVALID_TIME_IN_FORCE":                true,
-	"REJECTED_WOULD_BREACH_MAX_NOTIONAL":   true,
-	"CANNOT_MODIFY_NO_SUCH_ORDER":          true,
-	"REJECTED_MARKET_CLOSED":               true,
-	"REJECTED_FAILED_TO_PROCESS":           true,
-	"INVALID_TAKEPROFIT_PRICE":             true,
-	"INVALID_STOPLOSS_PRICE":               true,
-	"RATE_LIMITED":                         true,
-	"REJECTED_TOO_MANY_OPEN_ORDERS":        true,
-	"REJECTED_OPEN_INTEREST_LIMIT":         true,
-	"MODIFIED":                             true,
-}
-
 // pendingRequest waits for a specific response from the Trade WS.
 type pendingRequest struct {
 	// responseKey is the JSON key to match (e.g. "order_response")
 	responseKey string
 	// clientOrderID filters order responses (empty = match first)
 	clientOrderID string
-	// skipIfACK skips order_response messages with status "ACK", waiting for a terminal status.
-	skipIfACK bool
-	ch        chan json.RawMessage
+	ch            chan json.RawMessage
 }
 
 // TradeWS manages the authenticated Trade WebSocket connection.
@@ -93,25 +61,22 @@ type TradeWS struct {
 	state *State
 	log   *log.Logger
 
-	mu          sync.Mutex
-	conn        *websocket.Conn
-	authed      bool
-	authWaiters []chan error
+	mu           sync.Mutex
+	conn         *websocket.Conn
+	authed       bool
+	authRejected bool
+	writeMu      sync.Mutex
 
 	pendingMu sync.Mutex
 	pending   []*pendingRequest
-
-	// Channel to receive authenticated notification
-	authCh chan struct{}
 }
 
 func newTradeWS(url string, cfg *config.Config, state *State, logger *log.Logger) *TradeWS {
 	return &TradeWS{
-		url:    url,
-		cfg:    cfg,
-		state:  state,
-		log:    logger,
-		authCh: make(chan struct{}, 1),
+		url:   url,
+		cfg:   cfg,
+		state: state,
+		log:   logger,
 	}
 }
 
@@ -142,20 +107,8 @@ func (t *TradeWS) Run(ctx context.Context) {
 }
 
 func (t *TradeWS) connect(ctx context.Context) error {
-	// Proactively refresh the JWT before connecting so that a reconnect after
-	// token expiry (e.g. daemon running overnight) authenticates successfully.
-	if t.cfg.HasJWT() && oauth.IsTokenExpired(t.cfg.AccessToken) {
-		t.log.Printf("Trade WS: access token expired, refreshing...")
-		tokens, err := oauth.RefreshTokens(ctx, oauth.AuthURLForEnv(t.cfg.Env), t.cfg.RefreshToken)
-		if err != nil {
-			t.log.Printf("Trade WS: token refresh failed: %v", err)
-		} else {
-			t.cfg.AccessToken = tokens.AccessToken
-			t.cfg.RefreshToken = tokens.RefreshToken
-			if err := config.Save(t.cfg); err != nil {
-				t.log.Printf("Trade WS: failed to save refreshed token: %v", err)
-			}
-		}
+	if err := auth.EnsureFresh(ctx, t.cfg); err != nil {
+		return err
 	}
 
 	httpHeaders := http.Header{"User-Agent": {build.UserAgent()}}
@@ -171,8 +124,11 @@ func (t *TradeWS) connect(ctx context.Context) error {
 		}
 	}
 
-	conn, _, err := websocket.DefaultDialer.DialContext(ctx, t.url, httpHeaders)
+	conn, resp, err := websocket.DefaultDialer.DialContext(ctx, t.url, httpHeaders)
 	if err != nil {
+		if resp != nil && (resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden) {
+			t.rejectAuth()
+		}
 		return fmt.Errorf("dial: %w", err)
 	}
 	t.log.Print("Trade WS: connected")
@@ -264,12 +220,13 @@ func (t *TradeWS) dispatch(conn *websocket.Conn, data []byte) {
 	if msg.Authenticated != nil {
 		if *msg.Authenticated {
 			t.log.Printf("Trade WS: authenticated")
+			t.subscribeAll(conn)
 			t.mu.Lock()
 			t.authed = true
+			t.authRejected = false
 			t.mu.Unlock()
-			// Subscribe to user channels
-			t.subscribeAll(conn)
 		} else {
+			t.rejectAuth()
 			t.log.Printf("Trade WS: authentication failed")
 		}
 		return
@@ -277,9 +234,22 @@ func (t *TradeWS) dispatch(conn *websocket.Conn, data []byte) {
 
 	// Error response
 	if len(msg.Err) > 0 {
-		t.log.Printf("Trade WS: error: %s", string(msg.Err))
-		// Fail first pending request if any
-		t.failPending(msg.Err)
+		// Error frames may echo incoming_message, including auth credentials.
+		t.log.Print("Trade WS: request rejected")
+		var failure struct {
+			Incoming struct {
+				Type string `json:"type"`
+			} `json:"incoming_message"`
+		}
+		_ = json.Unmarshal(msg.Err, &failure)
+		switch failure.Incoming.Type {
+		case "auth":
+			t.rejectAuth()
+		case "subscribe":
+			// Subscription errors must not be attributed to an unrelated command.
+		default:
+			t.failPending(msg.Err)
+		}
 		return
 	}
 
@@ -295,20 +265,27 @@ func (t *TradeWS) dispatch(conn *websocket.Conn, data []byte) {
 		return
 	}
 
+	if len(msg.GetOrderResponse) > 0 {
+		var order Order
+		if json.Unmarshal(msg.GetOrderResponse, &order) == nil {
+			t.resolvePending("get_order_response", order.OrderID, msg.GetOrderResponse)
+		}
+		return
+	}
+
 	// Direct responses to commands
 	if len(msg.OrderResponse) > 0 {
 		var order Order
 		if err := json.Unmarshal(msg.OrderResponse, &order); err == nil {
-			// Update state for non-terminal statuses
-			switch order.Status {
-			case "ACK", "MODIFIED":
-				t.state.setOrder(&order)
-			case "FILLED", "CANCELLED", "CANCELLED_STP":
-				t.state.removeOrder(order.OrderID)
-			}
+			// Stream the full event, including fills, cancellations and rejections.
+			t.state.notify("orders", order.Symbol, msg.OrderResponse)
 			// Resolve pending request by client_order_id or generic order_response
-			t.resolvePending("order_response", order.ClientOrderID, msg.OrderResponse)
-			t.resolvePending("order_response", order.OrderID, msg.OrderResponse)
+			if !t.resolvePending("order_response", order.ClientOrderID, msg.OrderResponse) {
+				t.resolvePending("order_response", order.OrderID, msg.OrderResponse)
+			}
+			if order.Status != "ACK" {
+				t.resolvePending("order_final", order.ClientOrderID, msg.OrderResponse)
+			}
 		}
 		return
 	}
@@ -409,7 +386,7 @@ func (t *TradeWS) subscribeAll(conn *websocket.Conn) {
 		{"type": "subscribe", "params": map[string]any{"channels": []string{"fills"}}},
 	}
 	for _, s := range subs {
-		if err := conn.WriteJSON(s); err != nil {
+		if err := t.write(conn, s); err != nil {
 			t.log.Printf("Trade WS: subscribe error: %v", err)
 		}
 	}
@@ -442,19 +419,9 @@ func (t *TradeWS) Send(ctx context.Context, cmd map[string]any, responseKey, cli
 	t.pending = append(t.pending, p)
 	t.pendingMu.Unlock()
 
-	defer func() {
-		t.pendingMu.Lock()
-		next := t.pending[:0]
-		for _, x := range t.pending {
-			if x != p {
-				next = append(next, x)
-			}
-		}
-		t.pending = next
-		t.pendingMu.Unlock()
-	}()
+	defer t.removePending(p.ch)
 
-	if err := conn.WriteJSON(cmd); err != nil {
+	if err := t.write(conn, cmd); err != nil {
 		return nil, fmt.Errorf("write: %w", err)
 	}
 
@@ -487,32 +454,26 @@ func (t *TradeWS) SendNoWait(cmd map[string]any) error {
 	if conn == nil {
 		return fmt.Errorf("not connected")
 	}
+	return t.write(conn, cmd)
+}
+
+func (t *TradeWS) write(conn *websocket.Conn, cmd map[string]any) error {
+	t.writeMu.Lock()
+	defer t.writeMu.Unlock()
 	return conn.WriteJSON(cmd)
 }
 
-// IsAuthed returns whether the connection is authenticated.
-func (t *TradeWS) IsAuthed() bool {
+func (t *TradeWS) rejectAuth() {
 	t.mu.Lock()
 	defer t.mu.Unlock()
-	return t.authed
+	t.authed = false
+	t.authRejected = true
 }
 
-// WaitAuth waits until the connection is authenticated or ctx expires.
-func (t *TradeWS) WaitAuth(ctx context.Context) error {
-	deadline := time.Now().Add(15 * time.Second)
-	for {
-		if t.IsAuthed() {
-			return nil
-		}
-		if time.Now().After(deadline) {
-			return fmt.Errorf("authentication timeout")
-		}
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-time.After(200 * time.Millisecond):
-		}
-	}
+func (t *TradeWS) authStatus() (bool, bool) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.authed, t.authRejected
 }
 
 func (t *TradeWS) resolvePending(responseKey, clientOrderID string, data json.RawMessage) bool {
@@ -522,17 +483,8 @@ func (t *TradeWS) resolvePending(responseKey, clientOrderID string, data json.Ra
 		if p.responseKey != responseKey {
 			continue
 		}
-		if p.clientOrderID != "" && clientOrderID != "" && p.clientOrderID != clientOrderID {
+		if p.clientOrderID != "" && p.clientOrderID != clientOrderID {
 			continue
-		}
-		// If this waiter only wants terminal statuses, skip ACK responses.
-		if p.skipIfACK && responseKey == "order_response" {
-			var o struct {
-				Status string `json:"status"`
-			}
-			if json.Unmarshal(data, &o) == nil && o.Status == "ACK" {
-				continue
-			}
 		}
 		select {
 		case p.ch <- data:
@@ -547,12 +499,11 @@ func (t *TradeWS) resolvePending(responseKey, clientOrderID string, data json.Ra
 // PreRegisterFinal registers a pending request for the terminal order_response
 // for the given clientOrderID before the order is sent. This avoids a race where
 // the terminal status (FILLED, CANCELLED, etc.) arrives before WaitOnFinal is called.
-// The caller must call WaitOnFinal with the returned channel.
+// The caller must defer removePending even when submission fails.
 func (t *TradeWS) PreRegisterFinal(clientOrderID string) chan json.RawMessage {
 	p := &pendingRequest{
-		responseKey:   "order_response",
+		responseKey:   "order_final",
 		clientOrderID: clientOrderID,
-		skipIfACK:     true,
 		ch:            make(chan json.RawMessage, 1),
 	}
 	t.pendingMu.Lock()
@@ -563,18 +514,6 @@ func (t *TradeWS) PreRegisterFinal(clientOrderID string) chan json.RawMessage {
 
 // WaitOnFinal waits on a channel returned by PreRegisterFinal.
 func (t *TradeWS) WaitOnFinal(ctx context.Context, ch chan json.RawMessage, timeout time.Duration) (json.RawMessage, error) {
-	defer func() {
-		t.pendingMu.Lock()
-		next := t.pending[:0]
-		for _, p := range t.pending {
-			if p.ch != ch {
-				next = append(next, p)
-			}
-		}
-		t.pending = next
-		t.pendingMu.Unlock()
-	}()
-
 	select {
 	case data := <-ch:
 		if data == nil {
@@ -588,15 +527,29 @@ func (t *TradeWS) WaitOnFinal(ctx context.Context, ch chan json.RawMessage, time
 	}
 }
 
+func (t *TradeWS) removePending(ch chan json.RawMessage) {
+	t.pendingMu.Lock()
+	defer t.pendingMu.Unlock()
+	for i, p := range t.pending {
+		if p.ch == ch {
+			t.pending = append(t.pending[:i], t.pending[i+1:]...)
+			return
+		}
+	}
+}
+
 func (t *TradeWS) failPending(errData json.RawMessage) {
 	t.pendingMu.Lock()
 	defer t.pendingMu.Unlock()
-	if len(t.pending) > 0 {
-		p := t.pending[0]
+	for i, p := range t.pending {
+		if p.responseKey == "order_final" {
+			continue
+		}
 		select {
 		case p.ch <- errData:
 		default:
 		}
-		t.pending = t.pending[1:]
+		t.pending = append(t.pending[:i], t.pending[i+1:]...)
+		return
 	}
 }

@@ -74,32 +74,42 @@ type UnderlierPrice struct {
 // ---- Account types ----
 
 type Balance struct {
-	ID               string  `json:"id,omitempty"`
-	UserID           string  `json:"user_id,omitempty"`
-	Deposit          float64 `json:"deposit"`
-	RealisedPnl      float64 `json:"realised_pnl"`
-	UnrealisedPnl    float64 `json:"unrealised_pnl"`
-	OrderMargin      float64 `json:"order_margin"`
-	PositionMargin   float64 `json:"position_margin"`
-	AvailableBalance float64 `json:"available_balance"`
-	NetFunding       float64 `json:"net_funding"`
-	Fees             float64 `json:"fees,omitempty"`
+	ID                  string   `json:"id,omitempty"`
+	UserID              string   `json:"user_id,omitempty"`
+	Deposit             float64  `json:"deposit"`
+	RealisedPnl         float64  `json:"realised_pnl"`
+	UnrealisedPnl       float64  `json:"unrealised_pnl"`
+	OrderMargin         float64  `json:"order_margin"`
+	PositionMargin      float64  `json:"position_margin"`
+	AvailableBalance    float64  `json:"available_balance"`
+	NetFunding          float64  `json:"net_funding"`
+	Fees                float64  `json:"fees,omitempty"`
+	NetDeposits         float64  `json:"net_deposits"`
+	ReferralRewards     float64  `json:"referral_rewards"`
+	BuilderRewards      float64  `json:"builder_rewards"`
+	IsolatedEquity      *float64 `json:"isolated_equity,omitempty"`
+	WithdrawableBalance *float64 `json:"withdrawable_balance,omitempty"`
+	Timestamp           *float64 `json:"timestamp,omitempty"`
 }
 
 type Position struct {
-	ID                string  `json:"id,omitempty"`
-	Symbol            string  `json:"symbol"`
-	Position          float64 `json:"position"`
-	AveragePrice      float64 `json:"average_price"`
-	RealisedPnl       float64 `json:"realised_pnl"`
-	UnrealisedPnl     float64 `json:"unrealised_pnl"`
-	NetFunding        float64 `json:"net_funding"`
-	Leverage          float64 `json:"leverage"`
-	InitialMargin     float64 `json:"initial_margin"`
-	MaintenanceMargin float64 `json:"maintenance_margin"`
-	OpenOrders        float64 `json:"open_orders"`
-	OpenQuantity      float64 `json:"open_quantity"`
-	MarginAlloc       float64 `json:"margin_alloc"`
+	ID                 string   `json:"id,omitempty"`
+	Symbol             string   `json:"symbol"`
+	Position           float64  `json:"position"`
+	AveragePrice       float64  `json:"average_price"`
+	RealisedPnl        float64  `json:"realised_pnl"`
+	UnrealisedPnl      float64  `json:"unrealised_pnl"`
+	NetFunding         float64  `json:"net_funding"`
+	Leverage           float64  `json:"leverage"`
+	InitialMargin      float64  `json:"initial_margin,omitempty"`
+	Margin             float64  `json:"margin"`
+	MarginMode         string   `json:"margin_mode,omitempty"`
+	IsolatedAvailable  *float64 `json:"isolated_available,omitempty"`
+	IsolatedCollateral *float64 `json:"isolated_collateral,omitempty"`
+	MaintenanceMargin  float64  `json:"maintenance_margin"`
+	OpenOrders         float64  `json:"open_orders"`
+	OpenQuantity       float64  `json:"open_quantity"`
+	MarginAlloc        float64  `json:"margin_alloc"`
 }
 
 type Order struct {
@@ -137,6 +147,10 @@ type Fill struct {
 	RemainingQuantity float64 `json:"remaining_quantity"`
 	RealisedPnl       float64 `json:"realised_pnl"`
 	Timestamp         float64 `json:"timestamp"`
+	ExecutionType     string  `json:"execution_type,omitempty"`
+	OrderOrigin       string  `json:"order_origin,omitempty"`
+	TakeProfit        float64 `json:"take_profit,omitempty"`
+	StopLoss          float64 `json:"stop_loss,omitempty"`
 }
 
 // ---- Watcher ----
@@ -167,10 +181,9 @@ type State struct {
 	underlierPrices map[string]*UnderlierPrice
 
 	// Trade WS
-	positions  map[string]*Position
-	balance    *Balance
-	openOrders map[string]*Order // order_id → order
-	fills      []*Fill
+	positions map[string]*Position
+	balance   *Balance
+	fills     []*Fill
 
 	// Watchers
 	watcherMu sync.Mutex
@@ -188,7 +201,6 @@ func newState() *State {
 		openInterests:   make(map[string]*OpenInterest),
 		underlierPrices: make(map[string]*UnderlierPrice),
 		positions:       make(map[string]*Position),
-		openOrders:      make(map[string]*Order),
 	}
 }
 
@@ -247,7 +259,7 @@ func (s *State) setCandle(c *Candle) {
 	s.candles[c.Symbol][c.Resolution] = c
 	data := mustMarshal(c)
 	s.mu.Unlock()
-	s.notify("candle", c.Symbol, data)
+	s.notifyInterval("candle", c.Symbol, c.Resolution, data)
 }
 
 func (s *State) getCandle(symbol, interval string) *Candle {
@@ -289,6 +301,7 @@ func (s *State) setOpenInterest(oi *OpenInterest) {
 	s.mu.Lock()
 	s.openInterests[oi.Symbol] = oi
 	s.mu.Unlock()
+	s.notify("open_interest", oi.Symbol, mustMarshal(oi))
 }
 
 func (s *State) getOpenInterest(symbol string) *OpenInterest {
@@ -338,35 +351,6 @@ func (s *State) getAllPositions() []*Position {
 		if p.Position != 0 {
 			out = append(out, p)
 		}
-	}
-	return out
-}
-
-func (s *State) setOrder(o *Order) {
-	s.mu.Lock()
-	s.openOrders[o.OrderID] = o
-	s.mu.Unlock()
-	s.notify("orders", o.Symbol, mustMarshal(o))
-}
-
-func (s *State) removeOrder(orderID string) {
-	s.mu.Lock()
-	delete(s.openOrders, orderID)
-	s.mu.Unlock()
-}
-
-func (s *State) getOrder(orderID string) *Order {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	return s.openOrders[orderID]
-}
-
-func (s *State) getAllOrders() []*Order {
-	s.mu.RLock()
-	defer s.mu.RUnlock()
-	out := make([]*Order, 0, len(s.openOrders))
-	for _, o := range s.openOrders {
-		out = append(out, o)
 	}
 	return out
 }
@@ -421,10 +405,14 @@ func (s *State) removeWatcher(w *Watcher) {
 }
 
 func (s *State) notify(stream, symbol string, data json.RawMessage) {
+	s.notifyInterval(stream, symbol, "", data)
+}
+
+func (s *State) notifyInterval(stream, symbol, interval string, data json.RawMessage) {
 	s.watcherMu.Lock()
 	defer s.watcherMu.Unlock()
 	for _, w := range s.watchers {
-		if w.stream != stream {
+		if w.stream != stream || (w.interval != "" && w.interval != interval) {
 			continue
 		}
 		if w.symbol != "" && w.symbol != symbol {

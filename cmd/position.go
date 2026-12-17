@@ -22,7 +22,6 @@ var listPositionsCmd = &cobra.Command{
 	Use:   "list",
 	Short: "List all open positions",
 	Run: func(cmd *cobra.Command, args []string) {
-		requireDaemon()
 		requireAuth()
 		sendAndPrint(protocol.CmdGetPositions, nil)
 	},
@@ -32,7 +31,6 @@ var closePositionCmd = &cobra.Command{
 	Use:   "close",
 	Short: "Close an open position",
 	RunE: func(cmd *cobra.Command, args []string) error {
-		requireDaemon()
 		requireAuth()
 		if posSymbol == "" {
 			return fmt.Errorf("required: --symbol")

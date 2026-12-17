@@ -3,162 +3,168 @@ package cmd
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
 	"os"
+	"strings"
+	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/QFEX-org/cli/internal/auth"
 	"github.com/QFEX-org/cli/internal/build"
 	"github.com/QFEX-org/cli/internal/config"
-	"github.com/QFEX-org/cli/internal/oauth"
 )
 
-// apiGetURL makes a GET request to an arbitrary URL and returns the parsed JSON body.
+var apiClient = &http.Client{
+	Timeout: 30 * time.Second,
+	// Custom HMAC headers must never follow a redirect to another host.
+	CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+}
+
+var errSubaccountPermission = errors.New("listing subaccounts requires the subaccount_ops permission")
+
 func apiGetURL(u string, needsAuth bool) json.RawMessage {
-	return apiGetURLWithAccountSelection(u, needsAuth, true)
+	return mustRequest(http.MethodGet, u, nil, needsAuth, true)
 }
 
-func apiGetURLWithAccountSelection(u string, needsAuth bool, includeRequestedAccount bool) json.RawMessage {
-	req, err := http.NewRequest(http.MethodGet, u, nil)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
-	}
-	req.Header.Set("Accept", "application/json")
-	if needsAuth {
-		setAuthHeaders(req, includeRequestedAccount)
-	}
-	return doRequest(req)
-}
-
-// apiGet makes a GET request to the REST API and returns the parsed JSON body.
-// If needsAuth is true, HMAC auth headers are added.
 func apiGet(path string, params url.Values, needsAuth bool) json.RawMessage {
 	return apiGetWithAccountSelection(path, params, needsAuth, true)
 }
 
-func apiGetWithAccountSelection(path string, params url.Values, needsAuth bool, includeRequestedAccount bool) json.RawMessage {
+func apiGetWithAccountSelection(path string, params url.Values, needsAuth, includeAccount bool) json.RawMessage {
+	return mustRequest(http.MethodGet, apiURL(path, params), nil, needsAuth, includeAccount)
+}
+
+func apiURL(path string, params url.Values) string {
 	u := cfg.APIURL() + path
 	if len(params) > 0 {
 		u += "?" + params.Encode()
 	}
-	req, err := http.NewRequest(http.MethodGet, u, nil)
+	return u
+}
+
+func apiPostWithQueryAndAccountSelection(path string, params url.Values, payload any, includeAccount bool) json.RawMessage {
+	return mustRequest(http.MethodPost, apiURL(path, params), mustMarshalJSON(payload), true, includeAccount)
+}
+
+// printLookup writes a single JSON value and leaves errors to Cobra.
+func printLookup(cmd *cobra.Command, path string, params url.Values, needsAuth, includeAccount bool) error {
+	data, err := requestJSON(cfg, http.MethodGet, apiURL(path, params), nil, needsAuth, includeAccount)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+		return err
+	}
+	enc := json.NewEncoder(cmd.OutOrStdout())
+	enc.SetIndent("", "  ")
+	return enc.Encode(data)
+}
+
+func mustRequest(method, u string, body []byte, needsAuth, includeAccount bool) json.RawMessage {
+	data, err := requestJSON(cfg, method, u, body, needsAuth, includeAccount)
+	if err != nil {
+		exitWithError(err)
+	}
+	return data
+}
+
+func requestJSON(c *config.Config, method, u string, body []byte, needsAuth, includeAccount bool) (json.RawMessage, error) {
+	req, err := http.NewRequest(method, u, bytes.NewReader(body))
+	if err != nil {
+		return nil, err
 	}
 	req.Header.Set("Accept", "application/json")
-	if needsAuth {
-		setAuthHeaders(req, includeRequestedAccount)
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
 	}
-	return doRequest(req)
-}
-
-// apiPost makes an authenticated POST request and returns the parsed JSON body.
-func apiPost(path string, payload any) json.RawMessage {
-	return apiPostWithQuery(path, nil, payload)
-}
-
-func apiPostWithQuery(path string, params url.Values, payload any) json.RawMessage {
-	return apiPostWithQueryAndAccountSelection(path, params, payload, true)
-}
-
-func apiPostWithQueryAndAccountSelection(path string, params url.Values, payload any, includeRequestedAccount bool) json.RawMessage {
-	b, _ := json.Marshal(payload)
-	u := cfg.APIURL() + path
-	if len(params) > 0 {
-		u += "?" + params.Encode()
-	}
-	req, err := http.NewRequest(http.MethodPost, u, bytes.NewReader(b))
+	resp, err := sendRequest(c, req, needsAuth, includeAccount)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
-	}
-	req.Header.Set("Content-Type", "application/json")
-	req.Header.Set("Accept", "application/json")
-	setAuthHeaders(req, includeRequestedAccount)
-	return doRequest(req)
-}
-
-// apiStream makes a GET request and streams the response body to stdout (for CSV endpoints).
-func apiStream(path string, params url.Values, needsAuth bool) {
-	apiStreamWithAccountSelection(path, params, needsAuth, true)
-}
-
-func apiStreamWithAccountSelection(path string, params url.Values, needsAuth bool, includeRequestedAccount bool) {
-	u := cfg.APIURL() + path
-	if len(params) > 0 {
-		u += "?" + params.Encode()
-	}
-	req, err := http.NewRequest(http.MethodGet, u, nil)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
-	}
-	req.Header.Set("User-Agent", build.UserAgent())
-	if needsAuth {
-		setAuthHeaders(req, includeRequestedAccount)
-	}
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
+		return nil, err
 	}
 	defer resp.Body.Close()
-	if resp.StatusCode >= 400 {
-		body, _ := io.ReadAll(resp.Body)
-		fmt.Fprintf(os.Stderr, "Error %d: %s\n", resp.StatusCode, string(body))
-		os.Exit(1)
+	data, err := io.ReadAll(resp.Body)
+	if err != nil {
+		return nil, err
 	}
-	io.Copy(os.Stdout, resp.Body)
+	if len(data) == 0 && resp.StatusCode == http.StatusNoContent {
+		return json.RawMessage("null"), nil
+	}
+	if !json.Valid(data) {
+		return nil, fmt.Errorf("expected JSON from %s (HTTP %d)", req.URL.Path, resp.StatusCode)
+	}
+	return data, nil
 }
 
-func setAuthHeaders(req *http.Request, includeRequestedAccount bool) {
-	if cfg.HasJWT() {
-		if oauth.IsTokenExpired(cfg.AccessToken) {
-			if err := refreshAndSave(); err != nil {
-				fmt.Fprintf(os.Stderr, "Warning: token refresh failed: %v\n", err)
-			}
-		}
-		req.Header.Set("Authorization", "Bearer "+cfg.AccessToken)
-		setRequestedAccountHeader(req, includeRequestedAccount)
-		return
-	}
-	headers, err := auth.RESTHeaders(cfg.PublicKey, cfg.SecretKey)
+func apiStream(path string, params url.Values, needsAuth bool) {
+	req, err := http.NewRequest(http.MethodGet, apiURL(path, params), nil)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error generating auth headers: %v\n", err)
-		os.Exit(1)
+		exitWithError(err)
+	}
+	req.Header.Set("Accept", "text/csv")
+	resp, err := sendRequest(cfg, req, needsAuth, true)
+	if err != nil {
+		exitWithError(err)
+	}
+	defer resp.Body.Close()
+	if _, err := io.Copy(os.Stdout, resp.Body); err != nil {
+		exitWithError(err)
+	}
+}
+
+func sendRequest(c *config.Config, req *http.Request, needsAuth, includeAccount bool) (*http.Response, error) {
+	req.Header.Set("User-Agent", build.UserAgent())
+	if needsAuth {
+		if err := setAuthHeaders(c, req, includeAccount); err != nil {
+			return nil, err
+		}
+	}
+	client := *apiClient
+	if req.Header.Get("Accept") == "text/csv" {
+		client.Timeout = 5 * time.Minute
+	}
+	resp, err := client.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	if resp.StatusCode >= 200 && resp.StatusCode < 300 {
+		return resp, nil
+	}
+	defer resp.Body.Close()
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+	detail := strings.TrimSpace(string(body))
+	if resp.StatusCode == http.StatusUnauthorized && needsAuth {
+		return nil, fmt.Errorf("QFEX rejected credentials for %s (HTTP 401), run 'qfex login'", c.Environment())
+	}
+	if resp.StatusCode == http.StatusForbidden && req.Method == http.MethodGet && req.URL.Path == "/user/subaccounts" && detail == "insufficient API key permissions" {
+		return nil, errSubaccountPermission
+	}
+	return nil, fmt.Errorf("HTTP %d on %s: %s", resp.StatusCode, req.URL.Path, detail)
+}
+
+func setAuthHeaders(c *config.Config, req *http.Request, includeAccount bool) error {
+	if !c.HasCredentials() {
+		return fmt.Errorf("no credentials configured, run 'qfex login'")
+	}
+	if includeAccount && c.HasSelectedSubaccount() {
+		req.Header.Set("x-qfex-requested-account-id", c.SelectedSubaccount)
+	}
+	if c.HasJWT() {
+		if err := auth.EnsureFresh(req.Context(), c); err != nil {
+			return err
+		}
+		req.Header.Set("Authorization", "Bearer "+c.AccessToken)
+		return nil
+	}
+	headers, err := auth.RESTHeaders(c.PublicKey, c.SecretKey)
+	if err != nil {
+		return fmt.Errorf("generating auth headers: %w", err)
 	}
 	for k, v := range headers {
 		req.Header.Set(k, v)
 	}
-	setRequestedAccountHeader(req, includeRequestedAccount)
-}
-
-func setRequestedAccountHeader(req *http.Request, includeRequestedAccount bool) {
-	if includeRequestedAccount && cfg != nil && cfg.HasSelectedSubaccount() {
-		req.Header.Set("x-qfex-requested-account-id", cfg.SelectedSubaccount)
-	}
-}
-
-// refreshAndSave exchanges the stored refresh token for a new access token and
-// saves both tokens back to the config file.
-func refreshAndSave() error {
-	tokens, err := oauth.RefreshTokens(
-		rootCmd.Context(),
-		oauth.AuthURLForEnv(cfg.Env),
-		cfg.RefreshToken,
-	)
-	if err != nil {
-		return err
-	}
-	cfg.AccessToken = tokens.AccessToken
-	cfg.RefreshToken = tokens.RefreshToken
-	return config.Save(cfg)
+	return nil
 }
 
 // fetchSymbols returns all active symbol names from /refdata.
@@ -189,20 +195,4 @@ func symbolCompletion(cmd *cobra.Command, args []string, toComplete string) ([]s
 		return nil, cobra.ShellCompDirectiveNoFileComp
 	}
 	return fetchSymbols(), cobra.ShellCompDirectiveNoFileComp
-}
-
-func doRequest(req *http.Request) json.RawMessage {
-	req.Header.Set("User-Agent", build.UserAgent())
-	resp, err := http.DefaultClient.Do(req)
-	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: %v\n", err)
-		os.Exit(1)
-	}
-	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
-	if resp.StatusCode >= 400 {
-		fmt.Fprintf(os.Stderr, "Error %d: %s\n", resp.StatusCode, string(body))
-		os.Exit(1)
-	}
-	return json.RawMessage(body)
 }

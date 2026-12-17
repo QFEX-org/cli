@@ -46,3 +46,20 @@ func TestSelectedSubaccountUnsetPreservesZeroValue(t *testing.T) {
 		t.Fatalf("config file not written: %v", err)
 	}
 }
+
+func TestSaveReplacesPermissiveConfigPrivately(t *testing.T) {
+	t.Setenv("XDG_CONFIG_HOME", t.TempDir())
+	if err := os.MkdirAll(Dir(), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(Path(), []byte("env: prod\n"), 0644); err != nil {
+		t.Fatal(err)
+	}
+	if err := Save(&Config{AccessToken: "test"}); err != nil {
+		t.Fatal(err)
+	}
+	info, err := os.Stat(Path())
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal("expected owner-only credentials")
+	}
+}

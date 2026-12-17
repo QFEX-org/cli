@@ -22,6 +22,8 @@ var (
 	histOffset        int64
 	histOrderType     string
 	histDirection     string
+	histStatus        string
+	histSide          string
 )
 
 var historicOrdersCmd = &cobra.Command{
@@ -31,6 +33,18 @@ var historicOrdersCmd = &cobra.Command{
 		params := url.Values{}
 		if histSymbol != "" {
 			params.Set("symbol", histSymbol)
+		}
+		if histOrderID != "" {
+			params.Set("order_id", histOrderID)
+		}
+		if histSide != "" {
+			params.Set("order_side", histSide)
+		}
+		if histStatus != "" {
+			params.Set("order_status", histStatus)
+		}
+		if histOrderType != "" {
+			params.Set("order_type", histOrderType)
 		}
 		if histClientOrderID != "" {
 			params.Set("client_order_id", histClientOrderID)
@@ -150,6 +164,10 @@ func init() {
 		cmd.Flags().Int64Var(&histOffset, "offset", 0, "Pagination offset")
 	}
 
+	historicOrdersCmd.Flags().StringVar(&histOrderID, "order-id", "", "Filter by exchange order ID")
+	historicOrdersCmd.Flags().StringVar(&histSide, "side", "", "Filter by side (BUY/SELL)")
+	historicOrdersCmd.Flags().StringVar(&histOrderType, "order-type", "", "Filter by order type")
+	historicOrdersCmd.Flags().StringVar(&histStatus, "status", "", "Filter by terminal order status")
 	historicOrdersCmd.Flags().StringVar(&histClientOrderID, "client-order-id", "", "Filter by client order ID")
 
 	historicTwapsCmd.Flags().Int64Var(&histLimit, "limit", 100, "Max results (default 100, max 1000)")

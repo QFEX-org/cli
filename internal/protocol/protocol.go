@@ -68,10 +68,32 @@ const (
 	StreamUnderlier    = "underlier"
 )
 
+// Status describes the daemon's active session without any credentials.
+type Status struct {
+	Running      bool   `json:"running"`
+	PID          int    `json:"pid"`
+	Env          string `json:"env"`
+	Account      string `json:"account"`
+	LoginID      string `json:"login_id,omitempty"`
+	MDSURL       string `json:"mds_url"`
+	TradeURL     string `json:"trade_url"`
+	MDSConnected bool   `json:"mds_connected"`
+	TradeAuthed  bool   `json:"trade_authed"`
+	AuthRejected bool   `json:"auth_rejected,omitempty"`
+}
+
+// Session identifies the daemon checked by the CLI before a private request.
+type Session struct {
+	Env     string `json:"env"`
+	Account string `json:"account"`
+	LoginID string `json:"login_id"`
+}
+
 // Request is a message from CLI to daemon (newline-delimited JSON).
 type Request struct {
-	Cmd    string          `json:"cmd"`
-	Params json.RawMessage `json:"params,omitempty"`
+	Session *Session        `json:"session,omitempty"`
+	Cmd     string          `json:"cmd"`
+	Params  json.RawMessage `json:"params,omitempty"`
 }
 
 // Response is a message from daemon to CLI for one-shot commands.
@@ -131,13 +153,20 @@ type PlaceOrderParams struct {
 	OrderType     string  `json:"order_type"`
 	TimeInForce   string  `json:"order_time_in_force"`
 	Quantity      float64 `json:"quantity"`
-	Price         float64 `json:"price,omitempty"`
-	ReduceOnly    bool    `json:"reduce_only,omitempty"`
+	Price         float64 `json:"price"`
+	Dark          bool    `json:"dark,omitempty"`
+	ReduceOnly    bool    `json:"reduce_only"`
 	TakeProfit    float64 `json:"take_profit,omitempty"`
 	StopLoss      float64 `json:"stop_loss,omitempty"`
 	ClientOrderID string  `json:"client_order_id,omitempty"`
 	// WaitForFinal waits for the terminal status after the initial ACK.
 	WaitForFinal bool `json:"wait_for_final,omitempty"`
+}
+
+// AddOrderMessage is used by both the offline preview and live order submission.
+func (p PlaceOrderParams) AddOrderMessage() map[string]any {
+	p.WaitForFinal = false // CLI-only option, never sent to the exchange
+	return map[string]any{"type": "add_order", "params": p}
 }
 
 type CancelOrderParams struct {
